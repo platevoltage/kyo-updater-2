@@ -2,6 +2,7 @@ import { md5 } from '@noble/hashes/legacy.js'
 import {
   ESPLoader,
   Transport,
+  UsbJtagSerialReset,
   type FlashFreqValues,
   type FlashModeValues,
   type FlashOptions,
@@ -38,8 +39,8 @@ export interface FlashProgress {
 /**
  * How to get the chip into its ROM bootloader.
  *
- * - `auto` tries the DTR/RTS auto-reset first, then assumes the device is
- *   already in download mode, then tries the USB-JTAG reset sequence.
+ * - `auto` chooses based on the port: native USB-Serial/JTAG ports use the
+ *   USB-JTAG reset sequence, USB-UART bridges use the classic DTR/RTS pulse.
  * - `uart` only uses the classic DTR/RTS pulse (USB-UART bridges such as
  *   CH340/CP210x/FTDI).
  * - `no-reset` skips the reset lines and just syncs, for devices that already
@@ -74,14 +75,98 @@ const RESET_LABELS: Record<LoaderResetMode, string> = {
 
 const PORT_UNAVAILABLE = /failed to open serial port|access denied|permission|not found/i
 
+/**
+ * Transient open failures: closing and reopening the same SerialPort races
+ * with the OS releasing it, and the next open fails for a moment. These are
+ * worth retrying; permanent denials are not.
+ */
+const OPEN_BUSY = /failed to open serial port|cannot lock port|port is already open/i
+
 const USER_CANCELLED = /no port selected|user cancelled|user canceled/i
 
-const ESPRESSIF_VID = 0x303a
-const USB_JTAG_SERIAL_PID = 0x1001
+export const ESPRESSIF_VID = 0x303a
+export const USB_JTAG_SERIAL_PID = 0x1001
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
+
+/**
+ * esptool-js 0.7.1 ships a USB-Serial/JTAG reset sequence that releases GPIO0
+ * before the reset pulse, so the chip reboots into the application instead of
+ * the ROM bootloader.
+ *
+ * This is `usb_jtag_bootloader_reset` from Espressif's esp-pylib — the exact
+ * pulse train esptool.py and esp-idf-monitor use — translated to Web Serial:
+ * idle → GPIO0 low → EN held low for 100 ms → EN released last. The USB
+ * connection survives the EN-low phase (the peripheral stays up for JTAG),
+ * and the chip boots into download mode when EN rises.
+ */
+class CorrectUsbJtagSerialReset extends UsbJtagSerialReset {
+  private dtr = false
+  private rts = false
+
+  async reset(): Promise<void> {
+    const transport = this.transport
+    // Start from the lines' current state, like pyserial does.
+    try {
+      const signals = (await transport.device.getSignals()) as {
+        dataTerminalReady?: boolean
+        requestToSend?: boolean
+      }
+      this.dtr = signals.dataTerminalReady === true
+      this.rts = signals.requestToSend === true
+    } catch {
+      this.dtr = false
+      this.rts = false
+    }
+
+    // Write both lines together instead of relying on per-signal updates.
+    const write = async (): Promise<void> => {
+      await transport.setSignals(this.dtr, this.rts, undefined)
+    }
+    const setDtr = async (state: boolean): Promise<void> => {
+      this.dtr = state
+      await write()
+    }
+    const setRts = async (state: boolean): Promise<void> => {
+      // esptool re-applies the current DTR value after every RTS change
+      // (Windows' usbser.sys only flushes control-line writes on an RTS
+      // change; the extra write is harmless elsewhere).
+      this.rts = state
+      await write()
+      await write()
+    }
+    const settle = (): Promise<void> => delay(100)
+
+    await setRts(false)
+    await setDtr(false) // Idle
+    await settle()
+    await setDtr(true) // Set IO0 (GPIO0 low)
+    await setRts(false)
+    await settle()
+    await setRts(true) // EN low — chip in reset
+    await setDtr(false)
+    await setRts(true) // EN still low
+    await settle()
+    await setDtr(false)
+    await setRts(false) // EN high — chip boots into download mode
+  }
+}
+
+/** What kind of USB port this is, based on the Web Serial device info. */
+function classifyPort(port: SerialPort): { nativeUsb: boolean; usbJtag: boolean } {
+  try {
+    const info = port.getInfo()
+    return {
+      nativeUsb: info.usbVendorId === ESPRESSIF_VID,
+      usbJtag: info.usbVendorId === ESPRESSIF_VID && info.usbProductId === USB_JTAG_SERIAL_PID,
+    }
+  } catch {
+    return { nativeUsb: false, usbJtag: false }
+  }
+}
+
 
 /** Lowercase hex MD5, the format esptool-js uses for flash verification. */
 function md5Hex(data: Uint8Array): string {
@@ -106,52 +191,76 @@ function flashSizeBytes(value: string | undefined): number | null {
  * USB-Serial/JTAG download port. Web Serial cannot follow that
  * re-enumeration, so the caller has to select the new port afterwards.
  *
+ * @param port reuse a port the caller already has; when omitted the browser
+ *   shows the port picker first
  * @returns the application port that was reset
  */
-export async function requestBootloaderMode(): Promise<SerialPort> {
+export async function requestBootloaderMode(port?: SerialPort): Promise<SerialPort> {
   if (!('serial' in navigator)) {
     throw new Error('Web Serial is not available in this browser.')
   }
 
-  const port = await navigator.serial.requestPort()
-  await port.open({ baudRate: 1200 })
+  const target = port ?? (await navigator.serial.requestPort())
+  await target.open({ baudRate: 1200 })
   // Hold the line coding briefly so the firmware observes the 1200 baud request.
   await delay(150)
   try {
-    await port.close()
+    await target.close()
   } catch {
     // The board may disconnect as soon as it reboots into the ROM bootloader,
     // which is the outcome we want. A failed close is not an error here.
   }
-  return port
+  return target
 }
 
 /**
- * Look for the ROM USB-Serial/JTAG port among ports the user has already
- * granted. Returns null on a first run, where the browser must show the
- * port picker again instead.
+ * Look for the ROM USB-Serial/JTAG download port among ports the user has
+ * already granted — no interaction needed. Prefers the USB-Serial/JTAG
+ * product ID, but accepts any Espressif port the browser granted so a
+ * re-enumerated port with a custom PID is still found.
+ */
+export async function findGrantedDownloadPort(
+  exclude?: SerialPort | null,
+): Promise<SerialPort | null> {
+  if (!('serial' in navigator) || typeof navigator.serial.getPorts !== 'function') {
+    return null
+  }
+  try {
+    const ports = await navigator.serial.getPorts()
+    const candidates = ports.filter((port) => port !== exclude)
+    const isEspressif = (port: SerialPort): boolean => {
+      try {
+        return port.getInfo().usbVendorId === ESPRESSIF_VID
+      } catch {
+        return false
+      }
+    }
+    const isUsbJtag = (port: SerialPort): boolean => {
+      try {
+        const info = port.getInfo()
+        return info.usbVendorId === ESPRESSIF_VID && info.usbProductId === USB_JTAG_SERIAL_PID
+      } catch {
+        return false
+      }
+    }
+    return candidates.find(isUsbJtag) ?? candidates.find(isEspressif) ?? null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Wait for the ROM USB-Serial/JTAG port to appear among granted ports — for
+ * example right after a 1200 baud touch re-enumerates the device.
  */
 export async function waitForBootloaderPort(
   previous: SerialPort | null,
   timeoutMs = 2000,
 ): Promise<SerialPort | null> {
-  if (!('serial' in navigator) || typeof navigator.serial.getPorts !== 'function') {
-    return null
-  }
-
   const deadline = Date.now() + timeoutMs
   do {
-    try {
-      const ports = await navigator.serial.getPorts()
-      const match = ports.find((port) => {
-        if (port === previous) return false
-        const { usbVendorId, usbProductId } = port.getInfo()
-        return usbVendorId === ESPRESSIF_VID && usbProductId === USB_JTAG_SERIAL_PID
-      })
-      if (match) return match
-    } catch {
-      return null
-    }
+    const match = await findGrantedDownloadPort(previous)
+    if (match) return match
     await delay(200)
   } while (Date.now() < deadline)
 
@@ -173,6 +282,26 @@ export function isUserCancellation(error: unknown): boolean {
   return error instanceof Error && USER_CANCELLED.test(error.message)
 }
 
+/**
+ * True when the serial port went away while it was being used.
+ *
+ * This is expected while resetting a native-USB chip: the reset pulse reboots
+ * it into download mode and the USB device re-enumerates, which invalidates the
+ * open port object. Chrome reports that as a NetworkError, most often on
+ * `setSignals` ("Failed to set control signals").
+ */
+export function isPortLostError(error: unknown): boolean {
+  if (error instanceof DOMException && error.name === 'NetworkError') {
+    return true
+  }
+  const message = error instanceof Error ? error.message : String(error)
+  return (
+    /failed to set control signals|failed to read serial|failed to write serial|device lost|cannot lock port|failed to open serial port|the port is already open/i.test(
+      message,
+    )
+  )
+}
+
 export function describeError(error: unknown): string {
   const message =
     error instanceof Error ? error.message : typeof error === 'string' ? error : 'Unknown error'
@@ -180,13 +309,22 @@ export function describeError(error: unknown): string {
   if (/failed to connect with the device/i.test(message)) {
     return (
       'The serial port opened, but the chip did not answer the bootloader handshake. ' +
-      'This is a reset-method problem, not a missing BOOT button. ' +
-      'If the board uses native USB (ESP32-S3/C3/C6), click "Force download mode (1200 baud)", then select the new port that appears. ' +
-      'Otherwise try another Connection method under "Advanced connection options".'
+      'If the device keeps appearing and disappearing in the port list, close any other app ' +
+      'that is using the port and reconnect. If the port is stable, try a different ' +
+      'Connection method under Advanced connection options, or use ' +
+      '"Force download mode (1200 baud)" for native-USB boards.'
     )
   }
   if (/timed out waiting for packet header|failed to connect/i.test(message)) {
     return `${message} — the chip did not enter download mode. Try a different Connection method under Advanced connection options.`
+  }
+  if (/failed to set control signals|failed to read serial|failed to write serial/i.test(message)) {
+    return (
+      'The device rebooted while the app was talking to it, so the serial port went away. ' +
+      'That is normal after a reset into download mode — the app looks for the re-enumerated ' +
+      'port automatically. If nothing is found, connect again or use ' +
+      '"Force download mode (1200 baud)".'
+    )
   }
   if (/failed to open serial port|access denied|permission/i.test(message)) {
     return `${message} — close any other app (serial monitor, Arduino IDE, esptool) that is using the port.`
@@ -216,15 +354,44 @@ export class EspDevice {
       throw new Error('Web Serial is not available in this browser.')
     }
 
-    const port = options.port ?? (await navigator.serial.requestPort())
+    let port = options.port ?? (await navigator.serial.requestPort())
+
+    // Surface what the ROM itself says. A chip whose flash has no valid image
+    // prints "invalid header" and reboots about once a second, which is what
+    // makes its port blink in and out of the device list.
+    let bootLoopNoted = false
+    const log = (chunk: string): void => {
+      options.onLog(chunk)
+      if (!bootLoopNoted && /invalid header/i.test(chunk)) {
+        bootLoopNoted = true
+        options.onLog(
+          'The chip keeps rebooting because its flash has no valid image (the ROM prints ' +
+            '"invalid header"). The app keeps retrying the reset until it catches a boot ' +
+            'window — keep the device plugged in.',
+        )
+      }
+    }
 
     const terminal: IEspLoaderTerminal = {
       clean: () => undefined,
-      writeLine: (data) => options.onLog(data),
-      write: (data) => options.onLog(data),
+      writeLine: log,
+      write: log,
     }
 
-    const chain = RESET_CHAINS[options.resetMode ?? 'auto']
+    const requestedMode = options.resetMode ?? 'auto'
+    const portClass = classifyPort(port)
+
+    // Native USB: the USB-Serial/JTAG reset sequence enters download mode and
+    // is harmless when the chip is already waiting there, so it is the only
+    // strategy the automatic mode needs. Syncing without a reset cannot
+    // recover a boot-looping chip and only burns time on one.
+    const chain: LoaderResetMode[] =
+      requestedMode === 'auto'
+        ? portClass.nativeUsb
+          ? ['usb_reset']
+          : ['default_reset']
+        : [...RESET_CHAINS[requestedMode]]
+
     let lastError: unknown = null
 
     for (let index = 0; index < chain.length; index += 1) {
@@ -233,73 +400,132 @@ export class EspDevice {
         options.onLog(`Connection attempt ${index + 1}/${chain.length} — ${RESET_LABELS[mode]}`)
       }
 
-      const transport = new Transport(port, true)
-      const loader = new ESPLoader({
-        transport,
-        baudrate: options.baudRate,
-        terminal,
-        debugLogging: true,
-        // A larger receive buffer prevents dropped bytes during high-baud writes.
-        serialOptions: { bufferSize: 65536 },
-      })
+      // A boot-looping chip only shows a usable port for part of each second,
+      // and every reset pulse can re-enumerate it. Retry the same mode several
+      // times, reacquiring the re-enumerated port, until one attempt sticks.
+      const attempts = portClass.nativeUsb && mode !== 'no_reset' ? 8 : 1
+      const effectiveMode: LoaderResetMode = mode
 
-      try {
-        const portInfo = transport.getInfo()
-        if (portInfo) options.onLog(portInfo)
-
-        await loader.main(mode)
-
-        const chip = loader.chip
-        const secure = loader.secureDownloadMode
-
-        const [description, features, crystalFreq, mac, revision, flashSize] = await Promise.all([
-          secure
-            ? Promise.resolve(chip.CHIP_NAME)
-            : orFallback(chip.getChipDescription(loader), chip.CHIP_NAME),
-          secure ? Promise.resolve<string[]>([]) : orFallback(chip.getChipFeatures(loader), []),
-          secure ? Promise.resolve(0) : orFallback(chip.getCrystalFreq(loader), 0),
-          secure ? Promise.resolve('unavailable') : orFallback(chip.readMac(loader), 'unavailable'),
-          !secure && chip.getChipRevision
-            ? orFallback(chip.getChipRevision(loader), undefined)
-            : Promise.resolve(undefined),
-          secure ? Promise.resolve(undefined) : orFallback(loader.detectFlashSize(), undefined),
-        ])
-
-        const info: DeviceInfo = {
-          chipName: chip.CHIP_NAME,
-          description,
-          revision,
-          features,
-          mac,
-          crystalFreq,
-          flashSize,
-          bootloaderOffset: chip.BOOTLOADER_FLASH_OFFSET,
-          secureDownloadMode: secure,
+      for (let attempt = 0; attempt < attempts; attempt += 1) {
+        const transport = new Transport(port, true)
+        // esptool-js sends its low-level traces to the console only. Hook them
+        // so the ROM's own boot output (and the signature of a boot loop) is
+        // visible in the app log instead of the browser console.
+        transport.trace = (message: string): void => {
+          if (
+            /invalid header|boot:|waiting for download|serial port error|device lost/i.test(
+              message,
+            )
+          ) {
+            log(message)
+          }
         }
-
-        const device = new EspDevice(transport, loader, info)
-
-        transport.setDeviceLostCallback(() => {
-          if (device.closed) return
-          device.closed = true
-          options.onLost?.()
+        const loader = new ESPLoader({
+          transport,
+          baudrate: options.baudRate,
+          terminal,
+          debugLogging: true,
+          // esptool-js 0.7.1's built-in USB-Serial/JTAG reset releases GPIO0
+          // before the reset pulse, so the chip reboots into the application
+          // and the port re-enumerates on every retry. Use the esptool.py
+          // sequence instead.
+          resetConstructors: {
+            usbJTAGSerialReset: (resetTransport) => new CorrectUsbJtagSerialReset(resetTransport),
+          },
+          // A larger receive buffer prevents dropped bytes during high-baud writes.
+          serialOptions: { bufferSize: 65536 },
         })
 
-        return device
-      } catch (error) {
-        lastError = error
         try {
-          await transport.disconnect()
-        } catch {
-          // The port may never have opened; nothing else to release.
-        }
+          const portInfo = transport.getInfo()
+          if (portInfo) options.onLog(portInfo)
 
-        const message = error instanceof Error ? error.message : String(error)
-        // A failed open means the SerialPort itself is unusable; another
-        // reset strategy cannot fix that.
-        if (PORT_UNAVAILABLE.test(message)) break
-        if (index < chain.length - 1) {
-          options.onLog(`Connection attempt failed: ${message}`)
+          await loader.main(effectiveMode)
+
+          const chip = loader.chip
+          const secure = loader.secureDownloadMode
+
+          const [description, features, crystalFreq, mac, revision, flashSize] = await Promise.all([
+            secure
+              ? Promise.resolve(chip.CHIP_NAME)
+              : orFallback(chip.getChipDescription(loader), chip.CHIP_NAME),
+            secure ? Promise.resolve<string[]>([]) : orFallback(chip.getChipFeatures(loader), []),
+            secure ? Promise.resolve(0) : orFallback(chip.getCrystalFreq(loader), 0),
+            secure
+              ? Promise.resolve('unavailable')
+              : orFallback(chip.readMac(loader), 'unavailable'),
+            !secure && chip.getChipRevision
+              ? orFallback(chip.getChipRevision(loader), undefined)
+              : Promise.resolve(undefined),
+            secure ? Promise.resolve(undefined) : orFallback(loader.detectFlashSize(), undefined),
+          ])
+
+          const info: DeviceInfo = {
+            chipName: chip.CHIP_NAME,
+            description,
+            revision,
+            features,
+            mac,
+            crystalFreq,
+            flashSize,
+            bootloaderOffset: chip.BOOTLOADER_FLASH_OFFSET,
+            secureDownloadMode: secure,
+          }
+
+          const device = new EspDevice(transport, loader, info)
+
+          transport.setDeviceLostCallback(() => {
+            if (device.closed) return
+            device.closed = true
+            options.onLost?.()
+          })
+
+          return device
+        } catch (error) {
+          lastError = error
+          try {
+            await transport.disconnect()
+          } catch {
+            // The port may never have opened; nothing else to release.
+          }
+          // Closing and reopening the same port back to back races with the
+          // OS releasing it; without this pause the next attempt fails to
+          // open and the reset never gets a chance to run.
+          await delay(300)
+
+          const message = error instanceof Error ? error.message : String(error)
+          const lost = isPortLostError(error)
+
+          if (lost && attempt < attempts - 1) {
+            // The port object died mid-handshake. The device re-enumerates
+            // within a second; pick the fresh port object up and try again.
+            options.onLog('The port went away mid-handshake — waiting for it to come back…')
+            for (let wait = 0; wait < 5; wait += 1) {
+              await delay(300)
+              const reacquired = await findGrantedDownloadPort(port)
+              if (reacquired) {
+                port = reacquired
+                break
+              }
+            }
+            continue
+          }
+
+          if (OPEN_BUSY.test(message) && attempt < attempts - 1) {
+            // The OS needs longer than the settle pause before the port can
+            // be reopened; back off a little more each time.
+            options.onLog('The port is not ready yet — retrying…')
+            await delay(400 + attempt * 300)
+            continue
+          }
+
+          // A permanent open failure means this port object is unusable;
+          // another reset strategy cannot fix that.
+          if (PORT_UNAVAILABLE.test(message)) break
+          if (index < chain.length - 1) {
+            options.onLog(`Connection attempt failed: ${message}`)
+          }
+          break
         }
       }
     }
@@ -370,7 +596,10 @@ export class EspDevice {
   async reboot(): Promise<void> {
     if (this.closed) return
     try {
-      await this.loader.after('hard_reset')
+      // Chips on their internal USB peripheral disappear from the bus while
+      // EN is held low; the USB variant of esptool's hard reset holds it for
+      // 0.2 s and waits for re-enumeration before returning.
+      await this.loader.after('hard_reset', true)
     } catch {
       // The reset pulse is best-effort; a manual power cycle also works.
     }

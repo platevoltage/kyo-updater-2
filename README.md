@@ -30,20 +30,29 @@ USB without relying on the device's mass-storage update mode.
 ## Native-USB boards (ESP32-S3/C3/C6, and similar)
 
 If the board exposes its own USB port (it shows up as `/dev/cu.usbmodem…` on
-macOS and may briefly disappear when it resets), the running firmware has to be
-told to reboot into the ROM bootloader. The standard trick is the **1200 baud
-touch**, which is what PlatformIO does automatically:
+macOS), the running firmware has to be told to reboot into the ROM bootloader.
+The app does this automatically, the same way PlatformIO does:
 
-1. Click **Force download mode (1200 baud)** and select the port the device is
-   currently on.
-2. The app opens that port at 1200 baud and closes it. The board resets and
-   re-enumerates as its ROM download port, often `/dev/cu.usbmodem1101`.
-3. Click **Select download-mode port** and pick the new port.
+- **Connect** opens the port at 1200 baud and closes it. The firmware reboots
+  into its ROM download port, often `/dev/cu.usbmodem1101`, and the app
+  connects to it.
+- If the device is already in download mode (a blank chip, or one that stays in
+  the bootloader), the app syncs without resetting anything.
 
-The browser cannot follow the re-enumeration by itself, which is why this is a
-two-step flow. It also cannot reproduce PlatformIO's automatic port switching.
+No buttons are involved: the reset is driven entirely over USB, like esptool.
 
-Boards with a USB-UART bridge (CH340, CP210x, FTDI) usually do not need this —
+One browser limitation: Chrome only lets a page open ports you have explicitly
+granted. The first update asks you to select the port once in the port dialog.
+After that the app finds the download-mode port (`usbmodem1101`) by itself —
+clicking **Flash firmware** while disconnected connects to it automatically,
+with no picker and no reset button, like PlatformIO does.
+
+If the automatic connect cannot get in (for example after a failed flash left
+the device half-flashed), use **Force download mode (1200 baud)** — the same
+reset, sent manually — then pick the port the device comes back on. That button
+exists for recovery only; normal updates never need it.
+
+Boards with a USB-UART bridge (CH340, CP210x, FTDI) do not need any of this —
 their DTR/RTS auto-reset works directly, and **Choose serial port** is enough.
 
 ## Firmware layout
@@ -100,6 +109,9 @@ A full-chip erase removes the bootloader, partition table, NVS and OTA data —
 not just the application. Writing only `firmware.bin` afterwards succeeds and is
 verified, but the chip has nothing to boot from.
 
+A blank chip boots straight into the ROM download mode and waits there, so it is
+connectable as soon as you pick its port — the app syncs without resetting it.
+
 With `bootloader.bin` and `partitions.bin` in `src/lib`, selecting `firmware.bin`
 is enough even from blank: the app writes all three automatically. Without the
 bundle, flash one of these:
@@ -146,28 +158,32 @@ npm run preview  # serve the production build
 ## Troubleshooting
 
 **“Failed to connect with the device”** means the port opened, but the chip never
-answered the ROM bootloader handshake. It does **not** mean the app needs a BOOT
-button — that is only one way to force download mode, and many products do not
-have one. Check, in order:
+answered the ROM bootloader handshake. Check, in order:
+
+**“Failed to set control signals”** (a NetworkError on `setSignals`) means the
+device rebooted mid-conversation, which is what a reset into download mode looks
+like over native USB. The app follows the re-enumeration automatically and
+connects to the download-mode port; if the browser has not been granted that
+port yet it asks you to select it once.
 
 1. If the board uses native USB (the port looks like `usbmodem…`, or PlatformIO
    reported “Forcing reset using 1200bps open/close”), click **Force download
-   mode (1200 baud)** first, then **Select download-mode port**. See the section
-   above.
-2. Use a USB cable that carries data, plugged directly into the computer rather
+   mode (1200 baud)**, then pick the port the device comes back on. See the
+   section above.
+2. If the port is stable but the chip is not in download mode, set
+   **Advanced connection options → Connection method → No reset** only when you
+   know it is already waiting; otherwise try **USB-JTAG reset**.
+3. Use a USB cable that carries data, plugged directly into the computer rather
    than through a hub.
-3. Close anything else using the port (Arduino IDE serial monitor, PlatformIO,
+4. Close anything else using the port (Arduino IDE serial monitor, PlatformIO,
    `esptool`, a terminal).
-4. Make sure you selected the chip's port, not a Bluetooth or other serial
+5. Make sure you selected the chip's port, not a Bluetooth or other serial
    device. The activity log prints the selected port's USB vendor/product IDs.
-5. Under **Advanced connection options → Connection method**, try the other
-   modes. The default tries the DTR/RTS auto-reset, then “No reset”, then
-   USB-JTAG. In particular:
-   - **No reset** — use when the device is already in download mode when
-     plugged in, or when its DTR/RTS lines are not wired.
-   - **USB-JTAG reset** — use for chips that expose a native USB port instead of
-     a USB-UART bridge (ESP32-S3/C3/C6/S2 and similar).
-6. Try 115,200 baud if flashing fails after a successful connection.
+6. Under **Advanced connection options → Connection method**, try the other
+   modes. The automatic mode picks the reset from the port type: native USB
+   ports get the USB-Serial/JTAG sequence (with a retry without reset first),
+   and USB-UART bridges get the classic DTR/RTS pulse.
+7. Try 115,200 baud if flashing fails after a successful connection.
 
 If `esptool` works from the command line with the same device but the browser
 does not, the difference is almost always how the chip is put into download
@@ -196,9 +212,12 @@ correct offsets. Alternatively, use this app with `bootloader.bin` and
 `src/lib/esp.ts` wraps `esptool-js`:
 
 1. `navigator.serial.requestPort()` prompts for a port.
-2. `ESPLoader.main()` resets the chip, detects it, and uploads the flasher stub.
-3. `writeFlash()` writes each image, verifies it, and reports progress.
-4. `after('hard_reset')` reboots the device into the new firmware.
+2. For an automatic connection, a raw `SYNC` probe checks whether a ROM
+   bootloader is already listening. If so, the reset is skipped (`no_reset`);
+   otherwise the chip is reset normally.
+3. `ESPLoader.main()` detects the chip and uploads the flasher stub.
+4. `writeFlash()` writes each image, verifies it, and reports progress.
+5. `after('hard_reset')` reboots the device into the new firmware.
 
 `src/lib/bundled.ts` imports any `bootloader.bin`, `partitions.bin` and
 `boot_app0.bin` in `src/lib` as URLs. At flash time, `src/App.tsx` fetches the

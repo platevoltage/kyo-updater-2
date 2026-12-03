@@ -9,7 +9,11 @@ import {
 } from 'react'
 import {
   EspDevice,
+  ESPRESSIF_VID,
+  USB_JTAG_SERIAL_PID,
   describeError,
+  findGrantedDownloadPort,
+  isPortLostError,
   isUserCancellation,
   requestBootloaderMode,
   waitForBootloaderPort,
@@ -196,7 +200,8 @@ function App() {
   const appImagesAtZero = useMemo(() => firmware.filter(isAppImageAtZero), [firmware])
 
   const completeImageSet = useMemo(() => {
-    if (!device || appImagesAtZero.length > 0) return false
+    const bootloaderOffset = device?.bootloaderOffset ?? 0
+    if (appImagesAtZero.length > 0) return false
 
     const merged = firmware.some(
       (file) => /merged/i.test(file.name) && parseAddress(file.address) === 0,
@@ -204,7 +209,7 @@ function App() {
     if (merged) return true
 
     const addresses = new Set(firmware.map((file) => parseAddress(file.address)))
-    const hasBootloader = bundledBootloader !== null || addresses.has(device.bootloaderOffset)
+    const hasBootloader = bundledBootloader !== null || addresses.has(bootloaderOffset)
     const hasPartitions = bundledPartitions !== null || addresses.has(0x8000)
     const hasApp = addresses.has(0x10000)
     return hasBootloader && hasPartitions && hasApp
@@ -214,7 +219,7 @@ function App() {
 
   const canFlash =
     supported &&
-    connected &&
+    !busy &&
     firmware.length > 0 &&
     addressErrors.size === 0 &&
     !eraseIncomplete
@@ -233,15 +238,16 @@ function App() {
               : 'Not connected'
 
   const connect = useCallback(
-    async (overrides?: { port?: SerialPort; resetMode?: ResetMode }) => {
+    async (overrides?: { port?: SerialPort; resetMode?: ResetMode }): Promise<boolean> => {
       setError(null)
       setProgress(null)
       setStatus('connecting')
-      try {
+
+      const finishConnect = async (target: SerialPort, mode: ResetMode): Promise<boolean> => {
         const nextDevice = await EspDevice.connect({
           baudRate,
-          resetMode: overrides?.resetMode ?? resetMode,
-          port: overrides?.port,
+          resetMode: mode,
+          port: target,
           onLog: appendLog,
           onLost: () => {
             deviceRef.current = null
@@ -268,11 +274,94 @@ function App() {
         setStatus('connected')
         setBootloaderReady(false)
         return true
+      }
+
+      let port: SerialPort | null = null
+
+      try {
+        // If the browser has already granted the download-mode port (the ROM
+        // shows up as usbmodem…), use it directly instead of opening the
+        // picker. No user interaction is needed for granted ports.
+        if (!overrides?.port) {
+          const granted = await findGrantedDownloadPort()
+          if (granted) {
+            port = granted
+            appendLog('Using the download-mode port the browser already granted…')
+          }
+        }
+        if (!port) {
+          port = await navigator.serial.requestPort()
+        }
+        const mode = overrides?.resetMode ?? resetMode
+
+        let portInfo: SerialPortInfo | null = null
+        try {
+          portInfo = port.getInfo()
+        } catch {
+          portInfo = null
+        }
+        const nativeUsb = portInfo?.usbVendorId === ESPRESSIF_VID
+        const usbJtag = nativeUsb && portInfo?.usbProductId === USB_JTAG_SERIAL_PID
+
+        if (mode === 'auto' && nativeUsb && !usbJtag) {
+          // Native USB application ports ignore DTR/RTS reset pulses. Do what
+          // PlatformIO does: open the port at 1200 baud so the running firmware
+          // reboots into the ROM download port.
+          appendLog('Native USB port — rebooting the device into download mode…')
+          const previous = await requestBootloaderMode(port)
+          setBootloaderReady(true)
+          const romPort = await waitForBootloaderPort(previous, 4000)
+          if (romPort) {
+            appendLog('Found the download-mode port — connecting…')
+            return await finishConnect(romPort, 'auto')
+          }
+          try {
+            // The ROM may have come back on the same port without
+            // re-enumerating.
+            return await finishConnect(previous, 'no-reset')
+          } catch {
+            // The download-mode port is a different USB device. The browser
+            // needs permission for it once; the notice below covers that.
+            setStatus('idle')
+            return false
+          }
+        }
+
+        return await finishConnect(port, mode)
       } catch (caught) {
         if (isUserCancellation(caught)) {
           setStatus('idle')
           return false
         }
+
+        // Resetting a native-USB chip reboots it into download mode and the
+        // USB device re-enumerates, killing the port object mid-use (Chrome
+        // reports that as a NetworkError on setSignals/open/read). Follow the
+        // re-enumeration instead of showing an error.
+        if (isPortLostError(caught)) {
+          appendLog('The device rebooted while connecting — looking for the download-mode port…')
+          setBootloaderReady(true)
+          const romPort = port ? await waitForBootloaderPort(port, 5000) : null
+          if (romPort) {
+            appendLog('Found the download-mode port — connecting…')
+            try {
+              return await finishConnect(romPort, 'auto')
+            } catch {
+              setStatus('idle')
+              return false
+            }
+          }
+          try {
+            // The port object may have survived after all; try it once more.
+            if (port) return await finishConnect(port, 'auto')
+          } catch {
+            // The download-mode port needs permission once; the notice below
+            // explains how to finish.
+          }
+          setStatus('idle')
+          return false
+        }
+
         setError(describeError(caught))
         setStatus('idle')
         return false
@@ -289,21 +378,31 @@ function App() {
     try {
       appendLog('Sending the 1200 baud bootloader request…')
       const previous = await requestBootloaderMode()
-      appendLog('Device reset. Looking for the download-mode port…')
       setBootloaderReady(true)
-      const port = await waitForBootloaderPort(previous)
+      appendLog('Device reset. Looking for the download-mode port…')
+
+      const port = await waitForBootloaderPort(previous, 4000)
       if (port) {
-        appendLog('Found a previously granted download-mode port, connecting…')
+        appendLog('Found the download-mode port, connecting…')
         await connect({ port, resetMode: 'no-reset' })
         return
       }
-      setStatus('idle')
+
+      appendLog('The device did not re-enumerate — trying the same port…')
+      await connect({ port: previous, resetMode: 'no-reset' })
     } catch (caught) {
       if (isUserCancellation(caught)) {
         setStatus('idle')
         return
       }
-      setError(describeError(caught))
+      // The reset went out, but the new download-mode port may still need
+      // permission; the notice below explains how to finish. A dead port on
+      // the old device is expected in that case, so keep the message quiet.
+      if (!/failed to open serial port|not found|cannot lock port/i.test(
+        caught instanceof Error ? caught.message : String(caught),
+      )) {
+        setError(describeError(caught))
+      }
       setStatus('idle')
     }
   }, [appendLog, connect])
@@ -401,8 +500,16 @@ function App() {
   }, [])
 
   const handleFlash = useCallback(async () => {
-    const current = deviceRef.current
-    if (!current || firmware.length === 0) return
+    if (firmware.length === 0 || busy) return
+
+    // Clicking upload connects automatically: if the download-mode port has
+    // been granted to this page before, it is used without any picker.
+    let current = deviceRef.current
+    if (!current) {
+      const connectedNow = await connect()
+      current = deviceRef.current
+      if (!connectedNow || !current) return
+    }
 
     const planned: Array<{ name: string; data: Uint8Array; address: number }> = []
     for (const file of firmware) {
@@ -538,7 +645,7 @@ function App() {
         setDevice(null)
       }
     }
-  }, [appImagesAtZero, appendLog, eraseAll, firmware])
+  }, [appImagesAtZero, appendLog, busy, connect, eraseAll, firmware])
 
   const resetAfterSuccess = useCallback(() => {
     setStatus('idle')
@@ -694,8 +801,9 @@ function App() {
                     Force download mode (1200 baud)
                   </button>
                   <p className="hint">
-                    For ESP32-S3/C3/C6 boards using their native USB port. This resets the
-                    running firmware into the ROM bootloader; you then pick the new port.
+                    For native-USB boards when the automatic connect cannot get into the
+                    bootloader, e.g. after a failed flash. This is the same reset
+                    PlatformIO sends; you then pick the port the device comes back on.
                   </p>
                 </div>
               )}
@@ -781,7 +889,7 @@ function App() {
                       onChange={(event) => setResetMode(event.target.value as ResetMode)}
                       disabled={connected || busy}
                     >
-                      <option value="auto">Automatic (try each method)</option>
+                      <option value="auto">Automatic (detect download mode, then reset)</option>
                       <option value="uart">USB-UART auto-reset (DTR/RTS)</option>
                       <option value="usb-jtag">USB-JTAG reset (native USB)</option>
                       <option value="no-reset">No reset (already in download mode)</option>
@@ -810,8 +918,9 @@ function App() {
                     <>
                       The browser cannot tell whether your board has an auto-reset circuit. If
                       the handshake fails, try <strong>No reset</strong> or{' '}
-                      <strong>USB-JTAG reset</strong> above — most boards do not need a BOOT
-                      button.
+                      <strong>USB-JTAG reset</strong> above — most boards do not need anything
+                      else. Native-USB application ports are rebooted into download mode
+                      automatically at 1200 baud.
                     </>
                   )}
                 </p>
@@ -1069,12 +1178,12 @@ function App() {
               <p className="hint centered">
                 {!supported
                   ? 'Use a desktop browser with Web Serial support.'
-                  : !connected
-                    ? 'Connect a device to enable flashing.'
-                    : firmware.length === 0
-                      ? 'Choose a firmware file first.'
-                      : eraseIncomplete
-                        ? 'Add the bootloader and partition table, or turn off the full erase.'
+                  : firmware.length === 0
+                    ? 'Choose a firmware file first.'
+                    : eraseIncomplete
+                      ? 'Add the bootloader and partition table, or turn off the full erase.'
+                      : !connected
+                        ? 'Press to connect the device and start flashing.'
                         : 'Keep the cable connected until the device restarts.'}
               </p>
             </div>
