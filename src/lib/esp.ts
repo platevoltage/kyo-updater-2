@@ -1,3 +1,4 @@
+import { md5 } from '@noble/hashes/legacy.js'
 import {
   ESPLoader,
   Transport,
@@ -50,6 +51,8 @@ export type ResetMode = 'auto' | 'uart' | 'no-reset' | 'usb-jtag'
 export interface ConnectOptions {
   baudRate: number
   resetMode?: ResetMode
+  /** Reuse a port the caller already obtained (skips the port picker). */
+  port?: SerialPort
   onLog: (chunk: string) => void
   onLost?: () => void
 }
@@ -73,6 +76,88 @@ const PORT_UNAVAILABLE = /failed to open serial port|access denied|permission|no
 
 const USER_CANCELLED = /no port selected|user cancelled|user canceled/i
 
+const ESPRESSIF_VID = 0x303a
+const USB_JTAG_SERIAL_PID = 0x1001
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+/** Lowercase hex MD5, the format esptool-js uses for flash verification. */
+function md5Hex(data: Uint8Array): string {
+  let out = ''
+  for (const byte of md5(data)) out += byte.toString(16).padStart(2, '0')
+  return out
+}
+
+/** Parse the flash size string reported by esptool-js ("8MB") into bytes. */
+function flashSizeBytes(value: string | undefined): number | null {
+  if (!value) return null
+  const match = /^(\d+(?:\.\d+)?)\s*(KB|MB)$/i.exec(value.trim())
+  if (!match) return null
+  const amount = Number(match[1])
+  return amount * (match[2].toUpperCase() === 'MB' ? 1024 * 1024 : 1024)
+}
+
+/**
+ * Trigger the "1200 baud touch" used by Arduino/ESP-IDF native-USB firmware.
+ *
+ * The chip leaves the running application and re-enumerates as its ROM
+ * USB-Serial/JTAG download port. Web Serial cannot follow that
+ * re-enumeration, so the caller has to select the new port afterwards.
+ *
+ * @returns the application port that was reset
+ */
+export async function requestBootloaderMode(): Promise<SerialPort> {
+  if (!('serial' in navigator)) {
+    throw new Error('Web Serial is not available in this browser.')
+  }
+
+  const port = await navigator.serial.requestPort()
+  await port.open({ baudRate: 1200 })
+  // Hold the line coding briefly so the firmware observes the 1200 baud request.
+  await delay(150)
+  try {
+    await port.close()
+  } catch {
+    // The board may disconnect as soon as it reboots into the ROM bootloader,
+    // which is the outcome we want. A failed close is not an error here.
+  }
+  return port
+}
+
+/**
+ * Look for the ROM USB-Serial/JTAG port among ports the user has already
+ * granted. Returns null on a first run, where the browser must show the
+ * port picker again instead.
+ */
+export async function waitForBootloaderPort(
+  previous: SerialPort | null,
+  timeoutMs = 2000,
+): Promise<SerialPort | null> {
+  if (!('serial' in navigator) || typeof navigator.serial.getPorts !== 'function') {
+    return null
+  }
+
+  const deadline = Date.now() + timeoutMs
+  do {
+    try {
+      const ports = await navigator.serial.getPorts()
+      const match = ports.find((port) => {
+        if (port === previous) return false
+        const { usbVendorId, usbProductId } = port.getInfo()
+        return usbVendorId === ESPRESSIF_VID && usbProductId === USB_JTAG_SERIAL_PID
+      })
+      if (match) return match
+    } catch {
+      return null
+    }
+    await delay(200)
+  } while (Date.now() < deadline)
+
+  return null
+}
+
 async function orFallback<T>(promise: Promise<T>, fallback: T): Promise<T> {
   try {
     return await promise
@@ -94,11 +179,10 @@ export function describeError(error: unknown): string {
 
   if (/failed to connect with the device/i.test(message)) {
     return (
-      'The serial port opened, but the chip never answered the bootloader handshake. ' +
-      'This is usually the reset method, not a missing button: some boards need a different way to enter download mode. ' +
-      'Open "Advanced connection options" and try another Connection method. ' +
-      'If it is already in download mode when plugged in, choose "No reset". ' +
-      'For native USB boards choose "USB-JTAG reset". Also verify you picked the correct port and a data-capable USB cable.'
+      'The serial port opened, but the chip did not answer the bootloader handshake. ' +
+      'This is a reset-method problem, not a missing BOOT button. ' +
+      'If the board uses native USB (ESP32-S3/C3/C6), click "Force download mode (1200 baud)", then select the new port that appears. ' +
+      'Otherwise try another Connection method under "Advanced connection options".'
     )
   }
   if (/timed out waiting for packet header|failed to connect/i.test(message)) {
@@ -132,7 +216,7 @@ export class EspDevice {
       throw new Error('Web Serial is not available in this browser.')
     }
 
-    const port = await navigator.serial.requestPort()
+    const port = options.port ?? (await navigator.serial.requestPort())
 
     const terminal: IEspLoaderTerminal = {
       clean: () => undefined,
@@ -228,21 +312,58 @@ export class EspDevice {
     options: { eraseAll: boolean },
     onProgress: (progress: FlashProgress) => void,
   ): Promise<void> {
+    // "keep" leaves the flash parameters in the image headers untouched.
+    // Re-detecting and rewriting them is unsafe here: esptool-js 0.7.1
+    // rewrites the bootloader header without recomputing its appended SHA-256,
+    // which makes the ROM bootloader reject an otherwise correct image.
+    const flashBytes = flashSizeBytes(this.info.flashSize)
+    if (flashBytes !== null) {
+      for (const image of images) {
+        if (image.address + image.data.length > flashBytes) {
+          throw new Error(
+            `${image.data.length} bytes at 0x${image.address.toString(16)} do not fit in ` +
+              `the detected ${this.info.flashSize} flash.`,
+          )
+        }
+      }
+    }
+
     const flashOptions: FlashOptions = {
       fileArray: images.map((image) => ({
         data: image.data,
         address: image.address,
       })),
-      // "keep" preserves the flash parameters already baked into each image.
       flashMode: 'keep' as FlashModeValues,
       flashFreq: 'keep' as FlashFreqValues,
-      flashSize: 'detect' as FlashSizeValues,
+      flashSize: 'keep' as FlashSizeValues,
       eraseAll: options.eraseAll,
       compress: true,
+      calculateMD5Hash: md5Hex,
       reportProgress: (fileIndex, written, total) => onProgress({ fileIndex, written, total }),
     }
 
     await this.loader.writeFlash(flashOptions)
+  }
+
+  /**
+   * Check whether a second-stage bootloader is already present.
+   *
+   * Useful before an app-only flash: on a fully erased chip the app is written
+   * successfully but can never start. Returns null when the check itself is not
+   * possible (for example in secure download mode).
+   */
+  async bootloaderPresent(): Promise<boolean | null> {
+    try {
+      const header = await this.loader.readFlash(this.info.bootloaderOffset, 8)
+      if (header.length === 0) return false
+      if (header[0] === 0xe9) return true
+      // Unencrypted ESP images start with 0xE9. Flash encryption hides that,
+      // so only treat an obviously blank region as missing.
+      const blank = header.every((byte) => byte === 0xff || byte === 0x00)
+      return blank ? false : null
+    } catch {
+      return null
+    }
   }
 
   /** Hard-reset the chip so it boots the freshly written firmware. */

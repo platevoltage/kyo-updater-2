@@ -11,10 +11,18 @@ import {
   EspDevice,
   describeError,
   isUserCancellation,
+  requestBootloaderMode,
+  waitForBootloaderPort,
   type DeviceInfo,
   type FlashImage,
   type ResetMode,
 } from './lib/esp'
+import {
+  bundledBootApp0,
+  bundledBootloader,
+  bundledPartitions,
+  fetchBundledImage,
+} from './lib/bundled'
 import './App.css'
 
 type Status = 'idle' | 'connecting' | 'connected' | 'flashing' | 'restarting' | 'success'
@@ -25,6 +33,8 @@ interface FirmwareFile {
   size: number
   data: Uint8Array
   address: string
+  /** Address was inferred from the filename and may be re-inferred on connect. */
+  autoAddress: boolean
 }
 
 interface ProgressState {
@@ -36,6 +46,9 @@ interface ProgressState {
 const BAUD_RATES = [115200, 230400, 460800, 921600]
 const MAX_LOG_LINES = 500
 const ADDRESS_PATTERN = /^(?:0x)?([0-9a-f]+)$/i
+const BUNDLED_NAMES = [bundledBootloader, bundledPartitions, bundledBootApp0]
+  .filter((image) => image !== null)
+  .map((image) => image.name)
 
 function parseAddress(value: string): number | null {
   const match = value.trim().match(ADDRESS_PATTERN)
@@ -57,11 +70,23 @@ function formatBytes(bytes: number): string {
 
 function guessAddress(name: string, bootloaderOffset?: number): string {
   const lower = name.toLowerCase()
+  if (lower.includes('merged')) return '0x0'
   if (lower.includes('bootloader')) return toHex(bootloaderOffset ?? 0x1000)
   if (lower.includes('boot_app0') || lower.includes('ota_data')) return '0xe000'
   if (lower.includes('partition')) return '0x8000'
   if (lower.includes('app') || lower.includes('firmware')) return '0x10000'
   return '0x0'
+}
+
+/**
+ * True when a file looks like an application-only image but is addressed at
+ * 0x0. Writing it there covers the bootloader, partition table and NVS.
+ */
+function isAppImageAtZero(file: FirmwareFile): boolean {
+  if (parseAddress(file.address) !== 0) return false
+  const lower = file.name.toLowerCase()
+  if (lower.includes('merged')) return false
+  return lower.includes('firmware') || (lower.includes('app') && !lower.includes('boot_app0'))
 }
 
 function createId(): string {
@@ -77,6 +102,7 @@ function App() {
   const [firmware, setFirmware] = useState<FirmwareFile[]>([])
   const [baudRate, setBaudRate] = useState(460800)
   const [resetMode, setResetMode] = useState<ResetMode>('auto')
+  const [bootloaderReady, setBootloaderReady] = useState(false)
   const [eraseAll, setEraseAll] = useState(false)
   const [progress, setProgress] = useState<ProgressState | null>(null)
   const [log, setLog] = useState<string[]>([])
@@ -167,8 +193,31 @@ function App() {
     [firmware],
   )
 
+  const appImagesAtZero = useMemo(() => firmware.filter(isAppImageAtZero), [firmware])
+
+  const completeImageSet = useMemo(() => {
+    if (!device || appImagesAtZero.length > 0) return false
+
+    const merged = firmware.some(
+      (file) => /merged/i.test(file.name) && parseAddress(file.address) === 0,
+    )
+    if (merged) return true
+
+    const addresses = new Set(firmware.map((file) => parseAddress(file.address)))
+    const hasBootloader = bundledBootloader !== null || addresses.has(device.bootloaderOffset)
+    const hasPartitions = bundledPartitions !== null || addresses.has(0x8000)
+    const hasApp = addresses.has(0x10000)
+    return hasBootloader && hasPartitions && hasApp
+  }, [appImagesAtZero, device, firmware])
+
+  const eraseIncomplete = eraseAll && !completeImageSet
+
   const canFlash =
-    supported && connected && firmware.length > 0 && addressErrors.size === 0
+    supported &&
+    connected &&
+    firmware.length > 0 &&
+    addressErrors.size === 0 &&
+    !eraseIncomplete
 
   const statusLabel =
     status === 'connecting'
@@ -183,25 +232,72 @@ function App() {
               ? 'Connected'
               : 'Not connected'
 
-  const handleConnect = useCallback(async () => {
+  const connect = useCallback(
+    async (overrides?: { port?: SerialPort; resetMode?: ResetMode }) => {
+      setError(null)
+      setProgress(null)
+      setStatus('connecting')
+      try {
+        const nextDevice = await EspDevice.connect({
+          baudRate,
+          resetMode: overrides?.resetMode ?? resetMode,
+          port: overrides?.port,
+          onLog: appendLog,
+          onLost: () => {
+            deviceRef.current = null
+            setDevice(null)
+            setStatus('idle')
+            setError('The device disconnected. Reconnect it to continue.')
+          },
+        })
+        deviceRef.current = nextDevice
+        setDevice(nextDevice.info)
+        // Files can be chosen before the chip is known. Re-infer the
+        // bootloader address now that the chip family (and its bootloader
+        // offset) is available; never override an address the user edited.
+        setFirmware((previous) =>
+          previous.map((file) =>
+            file.autoAddress
+              ? {
+                  ...file,
+                  address: guessAddress(file.name, nextDevice.info.bootloaderOffset),
+                }
+              : file,
+          ),
+        )
+        setStatus('connected')
+        setBootloaderReady(false)
+        return true
+      } catch (caught) {
+        if (isUserCancellation(caught)) {
+          setStatus('idle')
+          return false
+        }
+        setError(describeError(caught))
+        setStatus('idle')
+        return false
+      }
+    },
+    [appendLog, baudRate, resetMode],
+  )
+
+  const handleConnect = useCallback(() => connect(), [connect])
+
+  const handleBootloaderReset = useCallback(async () => {
     setError(null)
-    setProgress(null)
     setStatus('connecting')
     try {
-      const nextDevice = await EspDevice.connect({
-        baudRate,
-        resetMode,
-        onLog: appendLog,
-        onLost: () => {
-          deviceRef.current = null
-          setDevice(null)
-          setStatus('idle')
-          setError('The device disconnected. Reconnect it to continue.')
-        },
-      })
-      deviceRef.current = nextDevice
-      setDevice(nextDevice.info)
-      setStatus('connected')
+      appendLog('Sending the 1200 baud bootloader request…')
+      const previous = await requestBootloaderMode()
+      appendLog('Device reset. Looking for the download-mode port…')
+      setBootloaderReady(true)
+      const port = await waitForBootloaderPort(previous)
+      if (port) {
+        appendLog('Found a previously granted download-mode port, connecting…')
+        await connect({ port, resetMode: 'no-reset' })
+        return
+      }
+      setStatus('idle')
     } catch (caught) {
       if (isUserCancellation(caught)) {
         setStatus('idle')
@@ -210,7 +306,21 @@ function App() {
       setError(describeError(caught))
       setStatus('idle')
     }
-  }, [appendLog, baudRate, resetMode])
+  }, [appendLog, connect])
+
+  const handleConnectBootloaderPort = useCallback(async () => {
+    try {
+      const port = await navigator.serial.requestPort()
+      await connect({ port, resetMode: 'no-reset' })
+    } catch (caught) {
+      if (isUserCancellation(caught)) {
+        setStatus('idle')
+        return
+      }
+      setError(describeError(caught))
+      setStatus('idle')
+    }
+  }, [connect])
 
   const handleDisconnect = useCallback(async () => {
     const current = deviceRef.current
@@ -218,6 +328,7 @@ function App() {
     setDevice(null)
     setStatus('idle')
     setProgress(null)
+    setBootloaderReady(false)
     await current?.disconnect()
   }, [])
 
@@ -233,17 +344,17 @@ function App() {
       }
 
       try {
-        const combinedCount = firmware.length + usable.length
         const loaded = await Promise.all(
           usable.map(async (file) => ({
             id: createId(),
             name: file.name,
             size: file.size,
             data: new Uint8Array(await file.arrayBuffer()),
-            address:
-              combinedCount === 1
-                ? '0x0'
-                : guessAddress(file.name, device?.bootloaderOffset),
+            // Infer from the filename for both single and multi-file drops, so
+            // dropping firmware.bin alone does not silently target 0x0 and
+            // overwrite the bootloader.
+            address: guessAddress(file.name, device?.bootloaderOffset),
+            autoAddress: true,
           })),
         )
         setFirmware((previous) => [...previous, ...loaded])
@@ -256,7 +367,7 @@ function App() {
         setError(describeError(caught))
       }
     },
-    [device?.bootloaderOffset, firmware.length],
+    [device?.bootloaderOffset],
   )
 
   const handleFilesChosen = useCallback(
@@ -279,7 +390,9 @@ function App() {
 
   const updateAddress = useCallback((id: string, address: string) => {
     setFirmware((previous) =>
-      previous.map((file) => (file.id === id ? { ...file, address } : file)),
+      previous.map((file) =>
+        file.id === id ? { ...file, address, autoAddress: false } : file,
+      ),
     )
   }, [])
 
@@ -291,7 +404,7 @@ function App() {
     const current = deviceRef.current
     if (!current || firmware.length === 0) return
 
-    const images: FlashImage[] = []
+    const planned: Array<{ name: string; data: Uint8Array; address: number }> = []
     for (const file of firmware) {
       const address = parseAddress(file.address)
       if (address === null) {
@@ -302,15 +415,97 @@ function App() {
         setError(`The flash address for ${file.name} must be 4 KB aligned.`)
         return
       }
-      images.push({ data: file.data, address })
+      planned.push({ name: file.name, data: file.data, address })
     }
 
-    const totalBytes = images.reduce((sum, image) => sum + image.data.length, 0)
+    if (appImagesAtZero.length > 0) {
+      const names = appImagesAtZero.map((file) => file.name).join(', ')
+      const confirmed = window.confirm(
+        `${names} is set to flash at 0x0, where the bootloader and partition table live. ` +
+          'Flashing it there overwrites those regions and can leave the device unbootable. ' +
+          'For an app-only update use 0x10000 instead. Flash anyway?',
+      )
+      if (!confirmed) return
+    }
+
     setError(null)
-    setProgress({ percent: 0, written: 0, total: totalBytes })
     setStatus('flashing')
+    setProgress({
+      percent: 0,
+      written: 0,
+      total: planned.reduce((sum, image) => sum + image.data.length, 0),
+    })
 
     try {
+      const covers = (address: number) =>
+        planned.some(
+          (image) => address >= image.address && address < image.address + image.data.length,
+        )
+
+      if (!covers(current.info.bootloaderOffset) && bundledBootloader) {
+        appendLog(
+          `Including bundled ${bundledBootloader.name} at ${toHex(current.info.bootloaderOffset)}.`,
+        )
+        planned.unshift({
+          name: bundledBootloader.name,
+          data: await fetchBundledImage(bundledBootloader),
+          address: current.info.bootloaderOffset,
+        })
+      }
+
+      if (!covers(0x8000) && bundledPartitions) {
+        appendLog(`Including bundled ${bundledPartitions.name} at 0x8000.`)
+        planned.unshift({
+          name: bundledPartitions.name,
+          data: await fetchBundledImage(bundledPartitions),
+          address: 0x8000,
+        })
+      }
+
+      if (!covers(0xe000) && bundledBootApp0) {
+        appendLog(`Including bundled ${bundledBootApp0.name} at 0xe000.`)
+        planned.unshift({
+          name: bundledBootApp0.name,
+          data: await fetchBundledImage(bundledBootApp0),
+          address: 0xe000,
+        })
+      }
+
+      // Bundled images are inserted here, not in the UI list, so they must be
+      // checked for collisions with whatever the user selected.
+      const sorted = [...planned].sort((first, second) => first.address - second.address)
+      for (let index = 1; index < sorted.length; index += 1) {
+        const previous = sorted[index - 1]
+        const next = sorted[index]
+        if (next.address < previous.address + previous.data.length) {
+          throw new Error(
+            `${next.name} at ${toHex(next.address)} overlaps ${previous.name} in flash.`,
+          )
+        }
+      }
+
+      const totalBytes = planned.reduce((sum, image) => sum + image.data.length, 0)
+      setProgress({ percent: 0, written: 0, total: totalBytes })
+
+      const includesBootloader = covers(current.info.bootloaderOffset)
+      if (!includesBootloader) {
+        appendLog('Checking whether the flash already has a bootloader…')
+        const present = await current.bootloaderPresent()
+        if (present === false) {
+          throw new Error(
+            'There is no bootloader at the start of the flash, so an app-only image ' +
+              'cannot start. Put bootloader.bin in src/lib, or select bootloader.bin, ' +
+              'partitions.bin and firmware.bin together.',
+          )
+        }
+        if (present === true) {
+          appendLog('Bootloader found — app-only update looks safe.')
+        } else {
+          appendLog('Could not read the bootloader region; continuing anyway.')
+        }
+      }
+
+      const images: FlashImage[] = planned.map(({ data, address }) => ({ data, address }))
       await current.flash(images, { eraseAll }, ({ fileIndex, written, total }) => {
         const completed = images
           .slice(0, fileIndex)
@@ -331,6 +526,8 @@ function App() {
       await current.disconnect()
       deviceRef.current = null
       setDevice(null)
+      // A destructive option should not stay armed for the next update.
+      setEraseAll(false)
       setStatus('success')
     } catch (caught) {
       setError(describeError(caught))
@@ -341,7 +538,7 @@ function App() {
         setDevice(null)
       }
     }
-  }, [eraseAll, firmware])
+  }, [appImagesAtZero, appendLog, eraseAll, firmware])
 
   const resetAfterSuccess = useCallback(() => {
     setStatus('idle')
@@ -410,7 +607,7 @@ function App() {
             </span>
             <div>
               <strong>Update complete</strong>
-              <p>Your device is restarting with the new firmware.</p>
+              <p>Every image was written and verified. Your device is restarting.</p>
             </div>
             <button type="button" className="btn btn-quiet" onClick={resetAfterSuccess}>
               Flash another device
@@ -485,6 +682,40 @@ function App() {
                   </button>
                 )}
               </div>
+
+              {!connected && supported && (
+                <div className="connect-extra">
+                  <button
+                    type="button"
+                    className="btn btn-quiet"
+                    onClick={() => void handleBootloaderReset()}
+                    disabled={busy}
+                  >
+                    Force download mode (1200 baud)
+                  </button>
+                  <p className="hint">
+                    For ESP32-S3/C3/C6 boards using their native USB port. This resets the
+                    running firmware into the ROM bootloader; you then pick the new port.
+                  </p>
+                </div>
+              )}
+
+              {bootloaderReady && !connected && (
+                <div className="notice connect-notice">
+                  <p>
+                    The device was reset at 1200 baud. Select the new download-mode port
+                    (often <code>usbmodem1101</code>) to finish connecting.
+                  </p>
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => void handleConnectBootloaderPort()}
+                    disabled={busy}
+                  >
+                    Select download-mode port
+                  </button>
+                </div>
+              )}
 
               {device && (
                 <dl className="device-grid">
@@ -595,7 +826,7 @@ function App() {
               </span>
               <div className="card-title">
                 <h2 id="firmware-heading">Choose firmware</h2>
-                <p>Select the .bin image you want to write to flash.</p>
+                <p>Select the application image (firmware.bin).</p>
               </div>
               <span className={`pill ${firmware.length > 0 ? 'pill-on' : ''}`}>
                 {firmware.length} file{firmware.length === 1 ? '' : 's'}
@@ -649,8 +880,7 @@ function App() {
                   Drop firmware here or <span className="link">browse</span>
                 </span>
                 <span className="drop-sub">
-                  .bin only · a merged image, or the individual bootloader, partition table
-                  and app images
+                  .bin only · usually just firmware.bin; merged images also work
                 </span>
               </label>
 
@@ -703,10 +933,38 @@ function App() {
                 </ul>
               )}
 
+              {BUNDLED_NAMES.length > 0 && (
+                <p className="hint bundled-hint">
+                  Bundled board images are added automatically when your selection does not
+                  already contain them: <strong>{BUNDLED_NAMES.join(', ')}</strong>. You only
+                  need to choose the application image.
+                </p>
+              )}
+
+              {!bundledBootloader && (
+                <p className="notice">
+                  <strong>bootloader.bin is missing from src/lib.</strong> App-only updates
+                  still work on a device that already has a bootloader, but a fully erased
+                  chip cannot be recovered until you add it.
+                </p>
+              )}
+
+              {appImagesAtZero.length > 0 && (
+                <p className="notice">
+                  <strong>Check the address.</strong>{' '}
+                  {appImagesAtZero.map((file) => file.name).join(', ')}{' '}
+                  {appImagesAtZero.length === 1 ? 'looks' : 'look'} like an application{' '}
+                  {appImagesAtZero.length === 1 ? 'image' : 'images'} but is set to{' '}
+                  <code>0x0</code>. That overwrites the bootloader and partition table. Use{' '}
+                  <code>0x10000</code> for an app-only update. If this really is a merged
+                  image, set it back to <code>0x0</code> and confirm the warning when flashing.
+                </p>
+              )}
+
               <div className="firmware-footer">
                 <p className="hint">
-                  Merged images usually start at <code>0x0</code>. A standalone app image
-                  normally starts at <code>0x10000</code>. Addresses must match your build.
+                  Merged images start at <code>0x0</code>; a standalone app image starts at{' '}
+                  <code>0x10000</code>. Bundled board images are added automatically.
                 </p>
                 <button
                   type="button"
@@ -720,8 +978,8 @@ function App() {
 
               {firmware.length > 0 && (
                 <p className="total-line">
-                  {firmware.length} image{firmware.length === 1 ? '' : 's'} ·{' '}
-                  {formatBytes(totalSize)} total
+                  {firmware.length} selected image{firmware.length === 1 ? '' : 's'} ·{' '}
+                  {formatBytes(totalSize)}
                 </p>
               )}
             </div>
@@ -754,6 +1012,16 @@ function App() {
                   <small>Removes saved settings, Wi-Fi credentials and NVS data.</small>
                 </span>
               </label>
+
+              {eraseIncomplete && (
+                <p className="notice">
+                  <strong>A full erase also removes the bootloader and partition table.</strong>{' '}
+                  The selection needs a bootloader, a partition table and an application
+                  image, or a merged image at <code>0x0</code>. Images bundled in{' '}
+                  <code>src/lib</code> are included automatically; otherwise select all four
+                  files.
+                </p>
+              )}
 
               {progress && (status === 'flashing' || status === 'restarting') && (
                 <div className="progress-block">
@@ -805,7 +1073,9 @@ function App() {
                     ? 'Connect a device to enable flashing.'
                     : firmware.length === 0
                       ? 'Choose a firmware file first.'
-                      : 'Keep the cable connected until the device restarts.'}
+                      : eraseIncomplete
+                        ? 'Add the bootloader and partition table, or turn off the full erase.'
+                        : 'Keep the cable connected until the device restarts.'}
               </p>
             </div>
           </section>
