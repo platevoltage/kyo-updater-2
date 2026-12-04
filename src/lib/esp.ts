@@ -87,6 +87,23 @@ const USER_CANCELLED = /no port selected|user cancelled|user canceled/i
 export const ESPRESSIF_VID = 0x303a
 export const USB_JTAG_SERIAL_PID = 0x1001
 
+/**
+ * The KYO link's USB identities. The running application and the ROM download
+ * mode enumerate as separate USB devices, so both are listed. The
+ * application's product ID should be pinned from the "Serial port WebSerial
+ * VendorID … ProductID …" log line after the first run-mode pairing.
+ */
+/**
+ * The KYO link's USB identity. It enumerates as 0x303a:0x1001 in BOTH the
+ * running application and the ROM download mode (it uses the USB-Serial/JTAG
+ * peripheral for both), so one filter covers every mode. Web Serial cannot
+ * distinguish the modes — the flow handles that by always entering download
+ * mode explicitly before connecting.
+ */
+export const KYO_DEVICE_FILTERS: SerialPortFilter[] = [
+  { usbVendorId: ESPRESSIF_VID, usbProductId: USB_JTAG_SERIAL_PID },
+]
+
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
@@ -168,6 +185,32 @@ function classifyPort(port: SerialPort): { nativeUsb: boolean; usbJtag: boolean 
 }
 
 
+/**
+ * Find a granted port belonging to the KYO link. The device uses the same
+ * VID/PID in run mode and download mode, so any granted Espressif port is
+ * the KYO link.
+ */
+export async function findGrantedAppPort(): Promise<SerialPort | null> {
+  if (!('serial' in navigator) || typeof navigator.serial.getPorts !== 'function') {
+    return null
+  }
+  try {
+    const ports = await navigator.serial.getPorts()
+    return (
+      ports.find((port) => {
+        try {
+          const info = port.getInfo()
+          return info.usbVendorId === ESPRESSIF_VID && info.usbProductId === USB_JTAG_SERIAL_PID
+        } catch {
+          return false
+        }
+      }) ?? null
+    )
+  } catch {
+    return null
+  }
+}
+
 /** Lowercase hex MD5, the format esptool-js uses for flash verification. */
 function md5Hex(data: Uint8Array): string {
   let out = ''
@@ -200,7 +243,9 @@ export async function requestBootloaderMode(port?: SerialPort): Promise<SerialPo
     throw new Error('Web Serial is not available in this browser.')
   }
 
-  const target = port ?? (await navigator.serial.requestPort())
+  const target =
+    port ??
+    (await navigator.serial.requestPort({ filters: KYO_DEVICE_FILTERS }))
   await target.open({ baudRate: 1200 })
   // Hold the line coding briefly so the firmware observes the 1200 baud request.
   await delay(150)
@@ -359,7 +404,9 @@ export class EspDevice {
       throw new Error('Web Serial is not available in this browser.')
     }
 
-    let port = options.port ?? (await navigator.serial.requestPort())
+    let port = options.port ?? (await navigator.serial.requestPort({
+      filters: KYO_DEVICE_FILTERS,
+    }))
 
     // Surface what the ROM itself says. A chip whose flash has no valid image
     // prints "invalid header" and reboots about once a second, which is what

@@ -43,10 +43,11 @@ The app does this automatically, the same way PlatformIO does:
 No buttons are involved: the reset is driven entirely over USB, like esptool.
 
 One browser limitation: Chrome only lets a page open ports you have explicitly
-granted. The first update asks you to select the port once in the port dialog.
-After that the app finds the download-mode port (`usbmodem1101`) by itself —
-clicking **Flash firmware** while disconnected connects to it automatically,
-with no picker and no reset button, like PlatformIO does.
+granted. The first connect shows the port picker — filtered to Espressif
+devices — and you select this device once. After that the app finds the
+download-mode port (`usbmodem1101`) by itself: clicking **Connect device**,
+**Flash firmware** or **Reset device** connects with no picker and no reset
+button, like PlatformIO does.
 
 If the automatic connect cannot get in (for example after a failed flash left
 the device half-flashed), use **Force download mode (1200 baud)** — the same

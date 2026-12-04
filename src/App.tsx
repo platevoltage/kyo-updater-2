@@ -10,8 +10,9 @@ import {
 import {
   EspDevice,
   ESPRESSIF_VID,
-  USB_JTAG_SERIAL_PID,
+  KYO_DEVICE_FILTERS,
   describeError,
+  findGrantedAppPort,
   findGrantedDownloadPort,
   isPortLostError,
   isUserCancellation,
@@ -127,6 +128,40 @@ function App() {
   const flashing = status === 'flashing' || status === 'restarting'
   const connected = device !== null
 
+  // True when the browser has a granted port for the KYO link. This is
+  // detection only — checking grants never opens the port, so it cannot reset
+  // the device. Opening (and with it the 1200 baud reboot into download mode)
+  // happens when the user flashes.
+  const [available, setAvailable] = useState(false)
+
+  const refreshAvailability = useCallback(async () => {
+    if (!('serial' in navigator)) return
+    try {
+      const granted = await findGrantedDownloadPort()
+      setAvailable(granted !== null)
+    } catch {
+      setAvailable(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!('serial' in navigator)) return
+    // Defer the first check so no state is set synchronously in the effect.
+    const initial = setTimeout(() => {
+      void refreshAvailability()
+    }, 0)
+    const onChange = (): void => {
+      void refreshAvailability()
+    }
+    navigator.serial.addEventListener('connect', onChange)
+    navigator.serial.addEventListener('disconnect', onChange)
+    return () => {
+      clearTimeout(initial)
+      navigator.serial.removeEventListener('connect', onChange)
+      navigator.serial.removeEventListener('disconnect', onChange)
+    }
+  }, [refreshAvailability])
+
   const appendLog = useCallback((chunk: string) => {
     const combined = logBufferRef.current + chunk
     const lines = combined.split(/\r\n|\r|\n/)
@@ -240,14 +275,12 @@ function App() {
             ? 'Complete'
             : device
               ? 'Connected'
-              : 'Not connected'
+              : available
+                ? 'Available'
+                : 'Not connected'
 
   const connect = useCallback(
-    async (overrides?: {
-      port?: SerialPort
-      resetMode?: ResetMode
-      autoPick?: boolean
-    }): Promise<boolean> => {
+    async (overrides?: { port?: SerialPort; resetMode?: ResetMode }): Promise<boolean> => {
       setError(null)
       setProgress(null)
       setStatus('connecting')
@@ -288,10 +321,10 @@ function App() {
       let port: SerialPort | null = null
 
       try {
-        // Flashes and resets may use the download-mode port the browser has
-        // already granted without showing the picker. The explicit
-        // "Choose serial port" button always opens the picker instead.
-        if (!overrides?.port && overrides?.autoPick) {
+        // This updater is dedicated to a single device: use the download-mode
+        // port the browser has already granted without showing the picker.
+        // The picker only appears the first time, when nothing is granted yet.
+        if (!overrides?.port) {
           const granted = await findGrantedDownloadPort()
           if (granted) {
             port = granted
@@ -299,7 +332,11 @@ function App() {
           }
         }
         if (!port) {
-          port = await navigator.serial.requestPort()
+          // Only Espressif devices in the picker — the updater is dedicated to
+          // one board, so nothing else should be selectable.
+          port = await navigator.serial.requestPort({
+            filters: KYO_DEVICE_FILTERS,
+          })
         }
         const mode = overrides?.resetMode ?? resetMode
 
@@ -310,19 +347,19 @@ function App() {
           portInfo = null
         }
         const nativeUsb = portInfo?.usbVendorId === ESPRESSIF_VID
-        const usbJtag = nativeUsb && portInfo?.usbProductId === USB_JTAG_SERIAL_PID
 
-        if (mode === 'auto' && nativeUsb && !usbJtag) {
-          // Native USB application ports ignore DTR/RTS reset pulses. Do what
-          // PlatformIO does: open the port at 1200 baud so the running firmware
-          // reboots into the ROM download port.
+        if (mode === 'auto' && nativeUsb) {
+          // The KYO link uses its USB-Serial/JTAG peripheral in run mode and
+          // download mode alike and ignores control-line resets, so always
+          // enter download mode with the 1200 baud touch (a line-coding
+          // change the peripheral handles itself).
           appendLog('Native USB port — rebooting the device into download mode…')
           const previous = await requestBootloaderMode(port)
           setBootloaderReady(true)
           const romPort = await waitForBootloaderPort(previous, 4000)
           if (romPort) {
             appendLog('Found the download-mode port — connecting…')
-            return await finishConnect(romPort, 'auto')
+            return await finishConnect(romPort, 'no-reset')
           }
           try {
             // The ROM may have come back on the same port without
@@ -386,7 +423,10 @@ function App() {
     setStatus('connecting')
     try {
       appendLog('Sending the 1200 baud bootloader request…')
-      const previous = await requestBootloaderMode()
+      // Touch the application port when it is already granted; the picker only
+      // appears if the application identity has never been granted.
+      const appPort = await findGrantedAppPort()
+      const previous = await requestBootloaderMode(appPort ?? undefined)
       setBootloaderReady(true)
       appendLog('Device reset. Looking for the download-mode port…')
 
@@ -420,7 +460,9 @@ function App() {
 
   const handleConnectBootloaderPort = useCallback(async () => {
     try {
-      const port = await navigator.serial.requestPort()
+      const port = await navigator.serial.requestPort({
+        filters: KYO_DEVICE_FILTERS,
+      })
       await connect({ port, resetMode: 'no-reset' })
     } catch (caught) {
       if (isUserCancellation(caught)) {
@@ -431,6 +473,72 @@ function App() {
       setStatus('idle')
     }
   }, [connect])
+
+  /**
+   * Connect to the KYO link for an upload or reset, entirely automatically.
+   *
+   * The device presents the same VID/PID in run mode and download mode and
+   * ignores control-line resets, so the flow always enters download mode via
+   * the 1200 baud touch (handled by the USB-Serial/JTAG peripheral) and then
+   * connects to the port it comes back on. The one-time pairing happens
+   * FIRST, while the click's user gesture is fresh — requestPort is rejected
+   * outside a user gesture.
+   */
+  const ensureConnected = useCallback(async (): Promise<EspDevice | null> => {
+    let current = deviceRef.current
+    if (current?.isClosed) {
+      current = null
+    }
+    if (current) return current
+
+    let port = await findGrantedAppPort()
+    if (!port) {
+      try {
+        port = await navigator.serial.requestPort({ filters: KYO_DEVICE_FILTERS })
+      } catch (caught) {
+        if (isUserCancellation(caught)) {
+          setStatus('idle')
+          return null
+        }
+        setError(describeError(caught))
+        setStatus('idle')
+        return null
+      }
+    }
+
+    appendLog('Rebooting the KYO link into download mode…')
+    try {
+      await requestBootloaderMode(port)
+    } catch (caught) {
+      if (isUserCancellation(caught)) {
+        setStatus('idle')
+        return null
+      }
+      // The port can vanish mid-touch as the device re-enumerates; try once
+      // more on the same object, which usually survives on macOS.
+      await new Promise((resolve) => setTimeout(resolve, 700))
+      try {
+        await requestBootloaderMode(port)
+      } catch (caughtAgain) {
+        setError(describeError(caughtAgain))
+        setStatus('idle')
+        return null
+      }
+    }
+    setBootloaderReady(true)
+
+    // Follow the device to its download-mode port — often the same object.
+    const romPort = (await waitForBootloaderPort(port, 4000)) ?? port
+    appendLog('Connecting to the download-mode port…')
+    const ok = await connect({ port: romPort, resetMode: 'no-reset' })
+    current = deviceRef.current
+    if (ok && current) return current
+
+    // The download-mode identity may need its one-time pairing; connect()
+    // shows the pairing notice in that case.
+    setStatus('idle')
+    return null
+  }, [appendLog, connect])
 
   const handleDisconnect = useCallback(async () => {
     const current = deviceRef.current
@@ -444,23 +552,15 @@ function App() {
 
   /** Hard-reset the device over the protocol, connecting first if needed. */
   const handleResetDevice = useCallback(async () => {
-    let current = deviceRef.current
-    if (current?.isClosed) {
-      current = null
-    }
-    if (!current) {
-      appendLog('Not connected — connecting for the reset…')
-      const connectedNow = await connect({ autoPick: true })
-      current = deviceRef.current
-      if (!connectedNow || !current) return
-    }
+    const current = await ensureConnected()
+    if (!current) return
     appendLog('Resetting the device…')
     try {
       await current.reboot(appendLog)
     } catch (error) {
       console.error('[reset] unexpected failure', error)
     }
-  }, [appendLog, connect])
+  }, [ensureConnected, appendLog])
 
   const ingestFiles = useCallback(
     async (fileList: FileList | File[]) => {
@@ -533,14 +633,9 @@ function App() {
   const handleFlash = useCallback(async () => {
     if (firmware.length === 0 || busy) return
 
-    // Clicking upload connects automatically: if the download-mode port has
-    // been granted to this page before, it is used without any picker.
-    let current = deviceRef.current
-    if (!current) {
-      const connectedNow = await connect({ autoPick: true })
-      current = deviceRef.current
-      if (!connectedNow || !current) return
-    }
+    // Upload connects and enters download mode entirely automatically.
+    const current = await ensureConnected()
+    if (!current) return
 
     const planned: Array<{ name: string; data: Uint8Array; address: number }> = []
     for (const file of firmware) {
@@ -678,7 +773,7 @@ function App() {
         setDevice(null)
       }
     }
-  }, [appImagesAtZero, appendLog, busy, connect, eraseAll, firmware])
+  }, [appImagesAtZero, appendLog, busy, ensureConnected, eraseAll, firmware])
 
   const resetAfterSuccess = useCallback(() => {
     setStatus('idle')
@@ -762,8 +857,8 @@ function App() {
                 1
               </span>
               <div className="card-title">
-                <h2 id="connect-heading">Connect your device</h2>
-                <p>Plug the ESP32 in with a USB cable that carries data.</p>
+                <h2 id="connect-heading">KYO link</h2>
+                <p>Plug it in with a USB cable that carries data.</p>
               </div>
               <span className={`pill ${connected ? 'pill-on' : ''} ${busy ? 'pill-busy' : ''}`}>
                 <span className="dot" aria-hidden="true" />
@@ -774,11 +869,19 @@ function App() {
             <div className="card-body">
               <div className="connect-row">
                 <div className="connect-copy">
-                  <strong>{device ? device.description : 'No device connected'}</strong>
+                  <strong>
+                    {device
+                      ? device.description
+                      : available
+                        ? 'KYO link available'
+                        : 'No KYO link detected'}
+                  </strong>
                   <span>
                     {device
-                      ? 'Serial bootloader detected. Ready to flash.'
-                      : 'Your browser will ask which serial port to use.'}
+                      ? 'Bootloader connected. Ready to flash.'
+                      : available
+                        ? 'Press Flash firmware — download mode happens automatically.'
+                        : 'Plug the KYO link in over USB, then pair it once.'}
                   </span>
                 </div>
 
@@ -801,6 +904,11 @@ function App() {
                       Disconnect
                     </button>
                   </div>
+                ) : available ? (
+                  <span className="pill pill-on">
+                    <span className="dot" aria-hidden="true" />
+                    Ready
+                  </span>
                 ) : (
                   <button
                     type="button"
@@ -828,7 +936,7 @@ function App() {
                         />
                       </svg>
                     )}
-                    {status === 'connecting' ? 'Connecting…' : 'Choose serial port'}
+                    {status === 'connecting' ? 'Connecting…' : 'Pair KYO link'}
                   </button>
                 )}
               </div>
