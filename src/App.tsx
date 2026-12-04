@@ -48,7 +48,6 @@ interface ProgressState {
   total: number
 }
 
-const BAUD_RATES = [115200, 230400, 460800, 921600]
 const MAX_LOG_LINES = 500
 const ADDRESS_PATTERN = /^(?:0x)?([0-9a-f]+)$/i
 const BUNDLED_NAMES = [bundledBootloader, bundledPartitions, bundledBootApp0]
@@ -83,17 +82,6 @@ function guessAddress(name: string, bootloaderOffset?: number): string {
   return '0x0'
 }
 
-/**
- * True when a file looks like an application-only image but is addressed at
- * 0x0. Writing it there covers the bootloader, partition table and NVS.
- */
-function isAppImageAtZero(file: FirmwareFile): boolean {
-  if (parseAddress(file.address) !== 0) return false
-  const lower = file.name.toLowerCase()
-  if (lower.includes('merged')) return false
-  return lower.includes('firmware') || (lower.includes('app') && !lower.includes('boot_app0'))
-}
-
 function createId(): string {
   if (typeof crypto !== 'undefined' && 'randomUUID' in crypto) {
     return crypto.randomUUID()
@@ -105,10 +93,7 @@ function App() {
   const [status, setStatus] = useState<Status>('idle')
   const [device, setDevice] = useState<DeviceInfo | null>(null)
   const [firmware, setFirmware] = useState<FirmwareFile[]>([])
-  const [baudRate, setBaudRate] = useState(460800)
-  const [resetMode, setResetMode] = useState<ResetMode>('auto')
   const [bootloaderReady, setBootloaderReady] = useState(false)
-  const [eraseAll, setEraseAll] = useState(false)
   const [progress, setProgress] = useState<ProgressState | null>(null)
   const [log, setLog] = useState<string[]>([])
   // Tail of the log that has not been terminated by a newline yet. esptool's
@@ -237,32 +222,8 @@ function App() {
     [firmware],
   )
 
-  const appImagesAtZero = useMemo(() => firmware.filter(isAppImageAtZero), [firmware])
-
-  const completeImageSet = useMemo(() => {
-    const bootloaderOffset = device?.bootloaderOffset ?? 0
-    if (appImagesAtZero.length > 0) return false
-
-    const merged = firmware.some(
-      (file) => /merged/i.test(file.name) && parseAddress(file.address) === 0,
-    )
-    if (merged) return true
-
-    const addresses = new Set(firmware.map((file) => parseAddress(file.address)))
-    const hasBootloader = bundledBootloader !== null || addresses.has(bootloaderOffset)
-    const hasPartitions = bundledPartitions !== null || addresses.has(0x8000)
-    const hasApp = addresses.has(0x10000)
-    return hasBootloader && hasPartitions && hasApp
-  }, [appImagesAtZero, device, firmware])
-
-  const eraseIncomplete = eraseAll && !completeImageSet
-
   const canFlash =
-    supported &&
-    !busy &&
-    firmware.length > 0 &&
-    addressErrors.size === 0 &&
-    !eraseIncomplete
+    supported && !busy && firmware.length > 0 && addressErrors.size === 0
 
   const statusLabel =
     status === 'connecting'
@@ -287,7 +248,7 @@ function App() {
 
       const finishConnect = async (target: SerialPort, mode: ResetMode): Promise<boolean> => {
         const nextDevice = await EspDevice.connect({
-          baudRate,
+          baudRate: 460800,
           resetMode: mode,
           port: target,
           onLog: appendLog,
@@ -338,7 +299,7 @@ function App() {
             filters: KYO_DEVICE_FILTERS,
           })
         }
-        const mode = overrides?.resetMode ?? resetMode
+        const mode = overrides?.resetMode ?? 'auto'
 
         let portInfo: SerialPortInfo | null = null
         try {
@@ -413,50 +374,10 @@ function App() {
         return false
       }
     },
-    [appendLog, baudRate, resetMode],
+    [appendLog],
   )
 
   const handleConnect = useCallback(() => connect(), [connect])
-
-  const handleBootloaderReset = useCallback(async () => {
-    setError(null)
-    setStatus('connecting')
-    try {
-      appendLog('Sending the 1200 baud bootloader request…')
-      // Touch the application port when it is already granted; the picker only
-      // appears if the application identity has never been granted.
-      const appPort = await findGrantedAppPort()
-      const previous = await requestBootloaderMode(appPort ?? undefined)
-      setBootloaderReady(true)
-      appendLog('Device reset. Looking for the download-mode port…')
-
-      const port = await waitForBootloaderPort(previous, 4000)
-      if (port) {
-        appendLog('Found the download-mode port, connecting…')
-        await connect({ port, resetMode: 'no-reset' })
-        return
-      }
-
-      appendLog('The device did not re-enumerate — trying the same port…')
-      await connect({ port: previous, resetMode: 'no-reset' })
-    } catch (caught) {
-      if (isUserCancellation(caught)) {
-        setStatus('idle')
-        return
-      }
-      // The reset went out, but the new download-mode port may still need
-      // permission; the notice below explains how to finish. A dead port on
-      // the old device is expected in that case, so keep the message quiet.
-      if (
-        !/failed to open serial port|not found|cannot lock port/i.test(
-          caught instanceof Error ? caught.message : String(caught),
-        )
-      ) {
-        setError(describeError(caught))
-      }
-      setStatus('idle')
-    }
-  }, [appendLog, connect])
 
   const handleConnectBootloaderPort = useCallback(async () => {
     try {
@@ -550,18 +471,6 @@ function App() {
     await current?.disconnect()
   }, [])
 
-  /** Hard-reset the device over the protocol, connecting first if needed. */
-  const handleResetDevice = useCallback(async () => {
-    const current = await ensureConnected()
-    if (!current) return
-    appendLog('Resetting the device…')
-    try {
-      await current.reboot(appendLog)
-    } catch (error) {
-      console.error('[reset] unexpected failure', error)
-    }
-  }, [ensureConnected, appendLog])
-
   const ingestFiles = useCallback(
     async (fileList: FileList | File[]) => {
       const all = Array.from(fileList)
@@ -618,14 +527,6 @@ function App() {
     [busy, ingestFiles],
   )
 
-  const updateAddress = useCallback((id: string, address: string) => {
-    setFirmware((previous) =>
-      previous.map((file) =>
-        file.id === id ? { ...file, address, autoAddress: false } : file,
-      ),
-    )
-  }, [])
-
   const removeFile = useCallback((id: string) => {
     setFirmware((previous) => previous.filter((file) => file.id !== id))
   }, [])
@@ -649,16 +550,6 @@ function App() {
         return
       }
       planned.push({ name: file.name, data: file.data, address })
-    }
-
-    if (appImagesAtZero.length > 0) {
-      const names = appImagesAtZero.map((file) => file.name).join(', ')
-      const confirmed = window.confirm(
-        `${names} is set to flash at 0x0, where the bootloader and partition table live. ` +
-          'Flashing it there overwrites those regions and can leave the device unbootable. ' +
-          'For an app-only update use 0x10000 instead. Flash anyway?',
-      )
-      if (!confirmed) return
     }
 
     setError(null)
@@ -739,7 +630,7 @@ function App() {
       }
 
       const images: FlashImage[] = planned.map(({ data, address }) => ({ data, address }))
-      await current.flash(images, { eraseAll }, ({ fileIndex, written, total }) => {
+      await current.flash(images, { eraseAll: false }, ({ fileIndex, written, total }) => {
         const completed = images
           .slice(0, fileIndex)
           .reduce((sum, image) => sum + image.data.length, 0)
@@ -761,8 +652,6 @@ function App() {
       await current.disconnect()
       deviceRef.current = null
       setDevice(null)
-      // A destructive option should not stay armed for the next update.
-      setEraseAll(false)
       setStatus('success')
     } catch (caught) {
       setError(describeError(caught))
@@ -773,7 +662,7 @@ function App() {
         setDevice(null)
       }
     }
-  }, [appImagesAtZero, appendLog, busy, ensureConnected, eraseAll, firmware])
+  }, [appendLog, busy, ensureConnected, firmware])
 
   const resetAfterSuccess = useCallback(() => {
     setStatus('idle')
@@ -890,14 +779,6 @@ function App() {
                     <button
                       type="button"
                       className="btn btn-quiet"
-                      onClick={() => void handleResetDevice()}
-                      disabled={busy}
-                    >
-                      Reset device
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-quiet"
                       onClick={() => void handleDisconnect()}
                       disabled={busy}
                     >
@@ -940,35 +821,6 @@ function App() {
                   </button>
                 )}
               </div>
-
-              {!connected && supported && (
-                <div className="connect-extra">
-                  <div className="connect-actions">
-                    <button
-                      type="button"
-                      className="btn btn-quiet"
-                      onClick={() => void handleBootloaderReset()}
-                      disabled={busy}
-                    >
-                      Force download mode (1200 baud)
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-quiet"
-                      onClick={() => void handleResetDevice()}
-                      disabled={busy}
-                    >
-                      Reset device
-                    </button>
-                  </div>
-                  <p className="hint">
-                    <strong>Force download mode</strong> resets the device into its ROM
-                    bootloader over USB, then connects to the port it comes back on.
-                    <strong> Reset device</strong> runs the post-flash hard reset, cycling
-                    through strategies as we debug it.
-                  </p>
-                </div>
-              )}
 
               {bootloaderReady && !connected && (
                 <div className="notice connect-notice">
@@ -1024,67 +876,6 @@ function App() {
                 <p className="notice">
                   Secure Download Mode is enabled. Only flashing is available, and some chip
                   details cannot be read.
-                </p>
-              )}
-
-              <details className="advanced">
-                <summary>Advanced connection options</summary>
-                <div className="advanced-body">
-                  <label className="field">
-                    <span>Baud rate</span>
-                    <select
-                      value={baudRate}
-                      onChange={(event) => setBaudRate(Number(event.target.value))}
-                      disabled={connected || busy}
-                    >
-                      {BAUD_RATES.map((rate) => (
-                        <option key={rate} value={rate}>
-                          {rate.toLocaleString()} baud
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <label className="field">
-                    <span>Connection method</span>
-                    <select
-                      value={resetMode}
-                      onChange={(event) => setResetMode(event.target.value as ResetMode)}
-                      disabled={connected || busy}
-                    >
-                      <option value="auto">Automatic (detect download mode, then reset)</option>
-                      <option value="uart">USB-UART auto-reset (DTR/RTS)</option>
-                      <option value="usb-jtag">USB-JTAG reset (native USB)</option>
-                      <option value="no-reset">No reset (already in download mode)</option>
-                    </select>
-                  </label>
-                  <p className="hint">
-                    Higher rates are faster. If connecting or flashing fails, try 115,200.
-                  </p>
-                </div>
-              </details>
-
-              {!device && (
-                <p className="hint">
-                  {resetMode === 'no-reset' ? (
-                    <>
-                      Make sure the device is already in download mode before choosing the
-                      serial port. Nothing will be toggled on DTR/RTS.
-                    </>
-                  ) : resetMode === 'usb-jtag' ? (
-                    <>
-                      Use this for chips that expose their own native USB port
-                      (USB-Serial/JTAG). If the port disappears after connecting, pick the
-                      new port and try again.
-                    </>
-                  ) : (
-                    <>
-                      The browser cannot tell whether your board has an auto-reset circuit. If
-                      the handshake fails, try <strong>No reset</strong> or{' '}
-                      <strong>USB-JTAG reset</strong> above — most boards do not need anything
-                      else. Native-USB application ports are rebooted into download mode
-                      automatically at 1200 baud.
-                    </>
-                  )}
                 </p>
               )}
             </div>
@@ -1158,8 +949,6 @@ function App() {
               {firmware.length > 0 && (
                 <ul className="file-list">
                   {firmware.map((file) => {
-                    const addressError = addressErrors.get(file.id)
-                    const invalid = addressError !== undefined
                     return (
                       <li className="file-row" key={file.id}>
                         <div className="file-main">
@@ -1172,19 +961,6 @@ function App() {
                           </div>
                         </div>
 
-                        <label className={`address-field ${invalid ? 'is-invalid' : ''}`}>
-                          <span>Address</span>
-                          <input
-                            value={file.address}
-                            onChange={(event) => updateAddress(file.id, event.target.value)}
-                            disabled={busy}
-                            spellCheck={false}
-                            autoComplete="off"
-                            aria-label={`Flash address for ${file.name}`}
-                            aria-invalid={invalid}
-                          />
-                        </label>
-
                         <button
                           type="button"
                           className="icon-button"
@@ -1194,10 +970,6 @@ function App() {
                         >
                           ×
                         </button>
-
-                        {addressError && (
-                          <p className="file-error is-error">{addressError}</p>
-                        )}
                       </li>
                     )
                   })}
@@ -1219,33 +991,6 @@ function App() {
                   chip cannot be recovered until you add it.
                 </p>
               )}
-
-              {appImagesAtZero.length > 0 && (
-                <p className="notice">
-                  <strong>Check the address.</strong>{' '}
-                  {appImagesAtZero.map((file) => file.name).join(', ')}{' '}
-                  {appImagesAtZero.length === 1 ? 'looks' : 'look'} like an application{' '}
-                  {appImagesAtZero.length === 1 ? 'image' : 'images'} but is set to{' '}
-                  <code>0x0</code>. That overwrites the bootloader and partition table. Use{' '}
-                  <code>0x10000</code> for an app-only update. If this really is a merged
-                  image, set it back to <code>0x0</code> and confirm the warning when flashing.
-                </p>
-              )}
-
-              <div className="firmware-footer">
-                <p className="hint">
-                  Merged images start at <code>0x0</code>; a standalone app image starts at{' '}
-                  <code>0x10000</code>. Bundled board images are added automatically.
-                </p>
-                <button
-                  type="button"
-                  className="btn btn-quiet"
-                  onClick={() => fileInputRef.current?.click()}
-                  disabled={busy}
-                >
-                  Add another file
-                </button>
-              </div>
 
               {firmware.length > 0 && (
                 <p className="total-line">
@@ -1271,29 +1016,6 @@ function App() {
             </header>
 
             <div className="card-body">
-              <label className="check-row">
-                <input
-                  type="checkbox"
-                  checked={eraseAll}
-                  onChange={(event) => setEraseAll(event.target.checked)}
-                  disabled={busy}
-                />
-                <span>
-                  <strong>Erase entire flash first</strong>
-                  <small>Removes saved settings, Wi-Fi credentials and NVS data.</small>
-                </span>
-              </label>
-
-              {eraseIncomplete && (
-                <p className="notice">
-                  <strong>A full erase also removes the bootloader and partition table.</strong>{' '}
-                  The selection needs a bootloader, a partition table and an application
-                  image, or a merged image at <code>0x0</code>. Images bundled in{' '}
-                  <code>src/lib</code> are included automatically; otherwise select all four
-                  files.
-                </p>
-              )}
-
               {progress && (status === 'flashing' || status === 'restarting') && (
                 <div className="progress-block">
                   <div
@@ -1342,11 +1064,9 @@ function App() {
                   ? 'Use a desktop browser with Web Serial support.'
                   : firmware.length === 0
                     ? 'Choose a firmware file first.'
-                    : eraseIncomplete
-                      ? 'Add the bootloader and partition table, or turn off the full erase.'
-                      : !connected
-                        ? 'Press to connect the device and start flashing.'
-                        : 'Keep the cable connected until the device restarts.'}
+                    : !connected
+                      ? 'Bootloader mode happens automatically when you flash.'
+                      : 'Keep the cable connected until the device restarts.'}
               </p>
             </div>
           </section>
