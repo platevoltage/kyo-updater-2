@@ -110,6 +110,10 @@ function App() {
   const [eraseAll, setEraseAll] = useState(false)
   const [progress, setProgress] = useState<ProgressState | null>(null)
   const [log, setLog] = useState<string[]>([])
+  // Tail of the log that has not been terminated by a newline yet. esptool's
+  // own output arrives newline-terminated; our own status messages do not, so
+  // the pending tail is rendered too instead of waiting for the next chunk.
+  const [logTail, setLogTail] = useState('')
   const [error, setError] = useState<string | null>(null)
   const [dragging, setDragging] = useState(false)
 
@@ -127,10 +131,11 @@ function App() {
     const combined = logBufferRef.current + chunk
     const lines = combined.split(/\r\n|\r|\n/)
     logBufferRef.current = lines.pop() ?? ''
-    if (lines.length === 0) return
     const completed = lines.filter((line) => line.trim().length > 0)
-    if (completed.length === 0) return
-    setLog((previous) => [...previous, ...completed].slice(-MAX_LOG_LINES))
+    if (completed.length > 0) {
+      setLog((previous) => [...previous, ...completed].slice(-MAX_LOG_LINES))
+    }
+    setLogTail(logBufferRef.current)
   }, [])
 
   useEffect(() => {
@@ -238,7 +243,11 @@ function App() {
               : 'Not connected'
 
   const connect = useCallback(
-    async (overrides?: { port?: SerialPort; resetMode?: ResetMode }): Promise<boolean> => {
+    async (overrides?: {
+      port?: SerialPort
+      resetMode?: ResetMode
+      autoPick?: boolean
+    }): Promise<boolean> => {
       setError(null)
       setProgress(null)
       setStatus('connecting')
@@ -279,10 +288,10 @@ function App() {
       let port: SerialPort | null = null
 
       try {
-        // If the browser has already granted the download-mode port (the ROM
-        // shows up as usbmodem…), use it directly instead of opening the
-        // picker. No user interaction is needed for granted ports.
-        if (!overrides?.port) {
+        // Flashes and resets may use the download-mode port the browser has
+        // already granted without showing the picker. The explicit
+        // "Choose serial port" button always opens the picker instead.
+        if (!overrides?.port && overrides?.autoPick) {
           const granted = await findGrantedDownloadPort()
           if (granted) {
             port = granted
@@ -398,9 +407,11 @@ function App() {
       // The reset went out, but the new download-mode port may still need
       // permission; the notice below explains how to finish. A dead port on
       // the old device is expected in that case, so keep the message quiet.
-      if (!/failed to open serial port|not found|cannot lock port/i.test(
-        caught instanceof Error ? caught.message : String(caught),
-      )) {
+      if (
+        !/failed to open serial port|not found|cannot lock port/i.test(
+          caught instanceof Error ? caught.message : String(caught),
+        )
+      ) {
         setError(describeError(caught))
       }
       setStatus('idle')
@@ -430,6 +441,26 @@ function App() {
     setBootloaderReady(false)
     await current?.disconnect()
   }, [])
+
+  /** Hard-reset the device over the protocol, connecting first if needed. */
+  const handleResetDevice = useCallback(async () => {
+    let current = deviceRef.current
+    if (current?.isClosed) {
+      current = null
+    }
+    if (!current) {
+      appendLog('Not connected — connecting for the reset…')
+      const connectedNow = await connect({ autoPick: true })
+      current = deviceRef.current
+      if (!connectedNow || !current) return
+    }
+    appendLog('Resetting the device…')
+    try {
+      await current.reboot(appendLog)
+    } catch (error) {
+      console.error('[reset] unexpected failure', error)
+    }
+  }, [appendLog, connect])
 
   const ingestFiles = useCallback(
     async (fileList: FileList | File[]) => {
@@ -506,7 +537,7 @@ function App() {
     // been granted to this page before, it is used without any picker.
     let current = deviceRef.current
     if (!current) {
-      const connectedNow = await connect()
+      const connectedNow = await connect({ autoPick: true })
       current = deviceRef.current
       if (!connectedNow || !current) return
     }
@@ -629,7 +660,9 @@ function App() {
 
       setStatus('restarting')
       setProgress({ percent: 100, written: totalBytes, total: totalBytes })
-      await current.reboot()
+      // Reset over the bootloader protocol: clear the force-download RTC flag,
+      // then arm the RTC watchdog — no control lines needed.
+      await current.reboot(appendLog)
       await current.disconnect()
       deviceRef.current = null
       setDevice(null)
@@ -750,14 +783,24 @@ function App() {
                 </div>
 
                 {connected ? (
-                  <button
-                    type="button"
-                    className="btn btn-quiet"
-                    onClick={() => void handleDisconnect()}
-                    disabled={busy}
-                  >
-                    Disconnect
-                  </button>
+                  <div className="connect-actions">
+                    <button
+                      type="button"
+                      className="btn btn-quiet"
+                      onClick={() => void handleResetDevice()}
+                      disabled={busy}
+                    >
+                      Reset device
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-quiet"
+                      onClick={() => void handleDisconnect()}
+                      disabled={busy}
+                    >
+                      Disconnect
+                    </button>
+                  </div>
                 ) : (
                   <button
                     type="button"
@@ -792,18 +835,29 @@ function App() {
 
               {!connected && supported && (
                 <div className="connect-extra">
-                  <button
-                    type="button"
-                    className="btn btn-quiet"
-                    onClick={() => void handleBootloaderReset()}
-                    disabled={busy}
-                  >
-                    Force download mode (1200 baud)
-                  </button>
+                  <div className="connect-actions">
+                    <button
+                      type="button"
+                      className="btn btn-quiet"
+                      onClick={() => void handleBootloaderReset()}
+                      disabled={busy}
+                    >
+                      Force download mode (1200 baud)
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-quiet"
+                      onClick={() => void handleResetDevice()}
+                      disabled={busy}
+                    >
+                      Reset device
+                    </button>
+                  </div>
                   <p className="hint">
-                    For native-USB boards when the automatic connect cannot get into the
-                    bootloader, e.g. after a failed flash. This is the same reset
-                    PlatformIO sends; you then pick the port the device comes back on.
+                    <strong>Force download mode</strong> resets the device into its ROM
+                    bootloader over USB, then connects to the port it comes back on.
+                    <strong> Reset device</strong> runs the post-flash hard reset, cycling
+                    through strategies as we debug it.
                   </p>
                 </div>
               )}
@@ -1200,6 +1254,7 @@ function App() {
                 onClick={() => {
                   logBufferRef.current = ''
                   setLog([])
+                  setLogTail('')
                 }}
               >
                 Clear
@@ -1216,6 +1271,7 @@ function App() {
                   {line}
                 </div>
               ))}
+              {logTail.trim().length > 0 && <div className="log-line">{logTail}</div>}
             </div>
           </section>
         )}

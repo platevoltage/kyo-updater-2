@@ -296,7 +296,7 @@ export function isPortLostError(error: unknown): boolean {
   }
   const message = error instanceof Error ? error.message : String(error)
   return (
-    /failed to set control signals|failed to read serial|failed to write serial|device lost|cannot lock port|failed to open serial port|the port is already open/i.test(
+    /failed to set control signals|failed to read serial|failed to write serial|device lost|serial data stream stopped|cannot lock port|failed to open serial port|the port is already open/i.test(
       message,
     )
   )
@@ -342,6 +342,11 @@ export class EspDevice {
   private closed = false
 
   readonly info: DeviceInfo
+
+  /** True once the port has been lost or explicitly disconnected. */
+  get isClosed(): boolean {
+    return this.closed
+  }
 
   private constructor(transport: Transport, loader: ESPLoader, info: DeviceInfo) {
     this.transport = transport
@@ -408,6 +413,23 @@ export class EspDevice {
 
       for (let attempt = 0; attempt < attempts; attempt += 1) {
         const transport = new Transport(port, true)
+        // esptool-js 0.7.1 records its cached DTR state only when DTR is true
+        // (Transport.setSignals uses `if (dtr)`), and re-sends the cached DTR
+        // after every RTS change (Transport.setRTS). A cleared DTR is
+        // therefore silently re-asserted later, which leaves IO0 held low and
+        // makes hard resets boot the chip into download mode instead of the
+        // application (esptool-js#279). Keep the cache accurate so those
+        // re-sends carry the real state.
+        const dtrCache = transport as unknown as { _DTR_state: boolean }
+        const originalSetSignals = transport.setSignals.bind(transport)
+        transport.setSignals = (
+          dtr?: boolean,
+          rts?: boolean,
+          breakSignal?: boolean,
+        ): Promise<void> => {
+          if (dtr !== undefined) dtrCache._DTR_state = dtr
+          return originalSetSignals(dtr, rts, breakSignal)
+        }
         // esptool-js sends its low-level traces to the console only. Hook them
         // so the ROM's own boot output (and the signature of a boot loop) is
         // visible in the app log instead of the browser console.
@@ -571,6 +593,7 @@ export class EspDevice {
     await this.loader.writeFlash(flashOptions)
   }
 
+
   /**
    * Check whether a second-stage bootloader is already present.
    *
@@ -592,16 +615,76 @@ export class EspDevice {
     }
   }
 
-  /** Hard-reset the chip so it boots the freshly written firmware. */
-  async reboot(): Promise<void> {
-    if (this.closed) return
+  /**
+   * Hard-reset the chip so it boots the freshly written firmware.
+   *
+   * On the ESP32-S3 this is a port of esptool 5.x's own reset: clear the
+   * "force download boot" RTC flag (without it the chip is stuck in download
+   * mode across every reset — arduino-esp32#6762), then arm the RTC watchdog
+   * so the chip resets itself. Both run over the bootloader protocol, so they
+   * work even when the host's control-line writes are ignored, as they are
+   * here. Other chips get the EN pulse.
+   */
+  async reboot(onLog?: (message: string) => void): Promise<void> {
+    const log = (message: string): void => {
+      onLog?.(message)
+      console.log('[reset]', message)
+    }
+    if (this.closed) {
+      log('Skipping the reset — the port is already gone.')
+      return
+    }
+
+    if (this.info.chipName.startsWith('ESP32-S3')) {
+      try {
+        log('Clearing the force-download flag and arming the RTC watchdog…')
+        try {
+          // esptool.py ESP32S3ROM.hard_reset: without this, the chip stays
+          // stuck in download mode across every reset.
+          await this.loader.writeReg(0x6000812c, 0, 0x1) // RTC_CNTL_OPTION1
+        } catch {
+          // The ROM can answer oddly after this write; it still applies.
+        }
+        // esptool.py ESP32S3ROM.watchdog_reset: unlock, set a short timeout,
+        // enable, lock — the watchdog then resets the chip on its own.
+        await this.loader.writeReg(0x600080b0, 0x50d83aa1) // WDT protect unlock
+        await this.loader.writeReg(0x6000809c, 2000) // WDT timeout
+        await this.loader.writeReg(0x60008098, 0xd0000102) // WDT enable
+        await this.loader.writeReg(0x600080b0, 0) // WDT lock
+        await delay(500)
+        log('Watchdog armed — the chip should reset and run the new firmware now.')
+        return
+      } catch (error) {
+        log(
+          `Watchdog reset failed: ${error instanceof Error ? error.message : String(error)}` +
+            ' — falling back to the EN pulse.',
+        )
+      }
+    }
+
     try {
-      // Chips on their internal USB peripheral disappear from the bus while
-      // EN is held low; the USB variant of esptool's hard reset holds it for
-      // 0.2 s and waits for re-enumeration before returning.
-      await this.loader.after('hard_reset', true)
-    } catch {
-      // The reset pulse is best-effort; a manual power cycle also works.
+      const transport = this.transport
+      // Sequence verified in esptool-js#279 on USB-Serial/JTAG and UART-bridge
+      // hardware: clear DTR through the transport first — both to release IO0
+      // and to make its cached DTR state correct, because setRTS re-sends the
+      // cached DTR after every RTS change — then pulse EN.
+      await transport.setDTR(false) // IO0 high — boot the application
+      await transport.setRTS(true) // EN low — chip in reset
+      await delay(200)
+      await transport.setRTS(false) // EN high — chip boots
+      await delay(200) // the device re-enumerates after leaving the bus
+      log('Reset sent — the device should be running the new firmware now.')
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      log(`The reset pulse failed: ${message}`)
+      try {
+        // Fall back to esptool's own reset helper before giving up quietly —
+        // the flash itself has already succeeded at this point.
+        await this.loader.after('hard_reset', true)
+        log('Sent the fallback reset instead.')
+      } catch {
+        log('The fallback reset also failed; power-cycle the device to run the new firmware.')
+      }
     }
   }
 

@@ -442,6 +442,12 @@
   border-top: 1px dashed var(--border);
 }
 
+.connect-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .connect-extra .hint {
   flex: 1 1 260px;
   margin: 0;

@@ -15,8 +15,9 @@ USB without relying on the device's mass-storage update mode.
   application image.
 - Verifies each written image with an MD5 check and reports per-file progress.
 - Optional full-chip erase, with a warning about losing NVS/settings.
-- Handles native-USB ESP32-S3/C3/C6 boards with the same 1200 baud reset that
-  PlatformIO uses, then prompts for the re-enumerated download port.
+- Handles native-USB ESP32-S3/C3/C6 boards with esptool.py's USB-Serial/JTAG
+  reset on connect and a register-based watchdog reset after flashing, which
+  needs no reset circuitry on the board.
 - Live esptool activity log for troubleshooting.
 - Keeps the baud rate configurable (115,200 – 921,600).
 
@@ -211,13 +212,17 @@ correct offsets. Alternatively, use this app with `bootloader.bin` and
 
 `src/lib/esp.ts` wraps `esptool-js`:
 
-1. `navigator.serial.requestPort()` prompts for a port.
-2. For an automatic connection, a raw `SYNC` probe checks whether a ROM
-   bootloader is already listening. If so, the reset is skipped (`no_reset`);
-   otherwise the chip is reset normally.
-3. `ESPLoader.main()` detects the chip and uploads the flasher stub.
-4. `writeFlash()` writes each image, verifies it, and reports progress.
-5. `after('hard_reset')` reboots the device into the new firmware.
+1. The connect flow uses ports the browser has already granted when possible
+   (the ROM download port, `usbmodem…`), falling back to the port picker once.
+2. For native USB, `ESPLoader.main()` runs with the USB-Serial/JTAG reset
+   sequence (esptool.py's, not esptool-js 0.7.1's broken one) and retries until
+   a reset lands; USB-UART bridges get the classic DTR/RTS pulse.
+3. `writeFlash()` writes each image, verifies it with MD5, and reports
+   progress.
+4. The post-flash reset runs over the bootloader protocol — it clears the
+   `RTC_CNTL_OPTION1` "force download boot" flag and arms the RTC watchdog
+   (esptool 5.x's reset for boards whose reset circuitry is missing or
+   unwired). No DTR/RTS writes are involved, so it works on any PCB.
 
 `src/lib/bundled.ts` imports any `bootloader.bin`, `partitions.bin` and
 `boot_app0.bin` in `src/lib` as URLs. At flash time, `src/App.tsx` fetches the
