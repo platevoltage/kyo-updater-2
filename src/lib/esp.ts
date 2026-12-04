@@ -211,6 +211,22 @@ export async function findGrantedAppPort(): Promise<SerialPort | null> {
   }
 }
 
+/**
+ * True when the port is genuinely attached. A grant record can outlive the
+ * device (Chrome keeps them after unplug), and the only way to tell is to try
+ * opening it. Harmless on the KYO link: opening at normal baud triggers
+ * nothing — only the 1200 baud touch enters download mode.
+ */
+export async function isPortPresent(port: SerialPort): Promise<boolean> {
+  try {
+    await port.open({ baudRate: 115200 })
+  } catch {
+    return false
+  }
+  await port.close().catch(() => undefined)
+  return true
+}
+
 /** Lowercase hex MD5, the format esptool-js uses for flash verification. */
 function md5Hex(data: Uint8Array): string {
   let out = ''

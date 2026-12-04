@@ -1,12 +1,4 @@
-import {
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type ChangeEvent,
-  type DragEvent,
-} from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   EspDevice,
   ESPRESSIF_VID,
@@ -15,6 +7,7 @@ import {
   findGrantedAppPort,
   findGrantedDownloadPort,
   isPortLostError,
+  isPortPresent,
   isUserCancellation,
   requestBootloaderMode,
   waitForBootloaderPort,
@@ -28,19 +21,10 @@ import {
   bundledPartitions,
   fetchBundledImage,
 } from './lib/bundled'
+import { FIRMWARE_VERSIONS } from './lib/firmware'
 import './App.css'
 
 type Status = 'idle' | 'connecting' | 'connected' | 'flashing' | 'restarting' | 'success'
-
-interface FirmwareFile {
-  id: string
-  name: string
-  size: number
-  data: Uint8Array
-  address: string
-  /** Address was inferred from the filename and may be re-inferred on connect. */
-  autoAddress: boolean
-}
 
 interface ProgressState {
   percent: number
@@ -49,18 +33,6 @@ interface ProgressState {
 }
 
 const MAX_LOG_LINES = 500
-const ADDRESS_PATTERN = /^(?:0x)?([0-9a-f]+)$/i
-const BUNDLED_NAMES = [bundledBootloader, bundledPartitions, bundledBootApp0]
-  .filter((image) => image !== null)
-  .map((image) => image.name)
-
-function parseAddress(value: string): number | null {
-  const match = value.trim().match(ADDRESS_PATTERN)
-  if (!match) return null
-  const parsed = Number.parseInt(match[1], 16)
-  if (!Number.isFinite(parsed) || parsed > 0xffffffff) return null
-  return parsed
-}
 
 function toHex(value: number): string {
   return `0x${value.toString(16)}`
@@ -72,27 +44,13 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
 }
 
-function guessAddress(name: string, bootloaderOffset?: number): string {
-  const lower = name.toLowerCase()
-  if (lower.includes('merged')) return '0x0'
-  if (lower.includes('bootloader')) return toHex(bootloaderOffset ?? 0x1000)
-  if (lower.includes('boot_app0') || lower.includes('ota_data')) return '0xe000'
-  if (lower.includes('partition')) return '0x8000'
-  if (lower.includes('app') || lower.includes('firmware')) return '0x10000'
-  return '0x0'
-}
-
-function createId(): string {
-  if (typeof crypto !== 'undefined' && 'randomUUID' in crypto) {
-    return crypto.randomUUID()
-  }
-  return `${Date.now()}-${Math.random().toString(16).slice(2)}`
-}
-
 function App() {
   const [status, setStatus] = useState<Status>('idle')
   const [device, setDevice] = useState<DeviceInfo | null>(null)
-  const [firmware, setFirmware] = useState<FirmwareFile[]>([])
+  // Firmware version to flash; defaults to the highest version in the list.
+  const [selectedVersion, setSelectedVersion] = useState<string | null>(
+    FIRMWARE_VERSIONS[FIRMWARE_VERSIONS.length - 1]?.version ?? null,
+  )
   const [bootloaderReady, setBootloaderReady] = useState(false)
   const [progress, setProgress] = useState<ProgressState | null>(null)
   const [log, setLog] = useState<string[]>([])
@@ -101,12 +59,10 @@ function App() {
   // the pending tail is rendered too instead of waiting for the next chunk.
   const [logTail, setLogTail] = useState('')
   const [error, setError] = useState<string | null>(null)
-  const [dragging, setDragging] = useState(false)
 
   const deviceRef = useRef<EspDevice | null>(null)
   const logBufferRef = useRef('')
   const logScrollRef = useRef<HTMLDivElement | null>(null)
-  const fileInputRef = useRef<HTMLInputElement | null>(null)
 
   const supported = typeof navigator !== 'undefined' && 'serial' in navigator
   const busy = status === 'connecting' || status === 'flashing' || status === 'restarting'
@@ -121,9 +77,19 @@ function App() {
 
   const refreshAvailability = useCallback(async () => {
     if (!('serial' in navigator)) return
+    // When a session is open the device is obviously present.
+    if (deviceRef.current) {
+      setAvailable(true)
+      return
+    }
     try {
       const granted = await findGrantedDownloadPort()
-      setAvailable(granted !== null)
+      if (!granted) {
+        setAvailable(false)
+        return
+      }
+      // Grant records can outlive the device; verify it is actually attached.
+      setAvailable(await isPortPresent(granted))
     } catch {
       setAvailable(false)
     }
@@ -179,51 +145,7 @@ function App() {
     }
   }, [])
 
-  const addressErrors = useMemo(() => {
-    const errors = new Map<string, string>()
-    const ranges: Array<{ id: string; name: string; start: number; end: number }> = []
-
-    for (const file of firmware) {
-      const parsed = parseAddress(file.address)
-      if (parsed === null) {
-        errors.set(file.id, 'Enter a hex address below 0xFFFFFFFF, e.g. 0x0 or 0x10000.')
-      } else if (parsed % 0x1000 !== 0) {
-        errors.set(file.id, 'The address must be 4 KB aligned (for example 0x0 or 0x10000).')
-      } else {
-        ranges.push({
-          id: file.id,
-          name: file.name,
-          start: parsed,
-          end: parsed + file.size,
-        })
-      }
-    }
-
-    for (let i = 0; i < ranges.length; i += 1) {
-      for (let j = i + 1; j < ranges.length; j += 1) {
-        const first = ranges[i]
-        const second = ranges[j]
-        if (first.start < second.end && second.start < first.end) {
-          if (!errors.has(first.id)) {
-            errors.set(first.id, `Overlaps ${second.name} in flash.`)
-          }
-          if (!errors.has(second.id)) {
-            errors.set(second.id, `Overlaps ${first.name} in flash.`)
-          }
-        }
-      }
-    }
-
-    return errors
-  }, [firmware])
-
-  const totalSize = useMemo(
-    () => firmware.reduce((sum, file) => sum + file.size, 0),
-    [firmware],
-  )
-
-  const canFlash =
-    supported && !busy && firmware.length > 0 && addressErrors.size === 0
+  const canFlash = supported && !busy && selectedVersion !== null
 
   const statusLabel =
     status === 'connecting'
@@ -261,19 +183,6 @@ function App() {
         })
         deviceRef.current = nextDevice
         setDevice(nextDevice.info)
-        // Files can be chosen before the chip is known. Re-infer the
-        // bootloader address now that the chip family (and its bootloader
-        // offset) is available; never override an address the user edited.
-        setFirmware((previous) =>
-          previous.map((file) =>
-            file.autoAddress
-              ? {
-                  ...file,
-                  address: guessAddress(file.name, nextDevice.info.bootloaderOffset),
-                }
-              : file,
-          ),
-        )
         setStatus('connected')
         setBootloaderReady(false)
         return true
@@ -287,7 +196,8 @@ function App() {
         // The picker only appears the first time, when nothing is granted yet.
         if (!overrides?.port) {
           const granted = await findGrantedDownloadPort()
-          if (granted) {
+          // Grant records can outlive the device; probe before trusting one.
+          if (granted && (await isPortPresent(granted))) {
             port = granted
             appendLog('Using the download-mode port the browser already granted…')
           }
@@ -413,6 +323,10 @@ function App() {
     if (current) return current
 
     let port = await findGrantedAppPort()
+    if (port && !(await isPortPresent(port))) {
+      // The grant record outlived the device — pair again instead.
+      port = null
+    }
     if (!port) {
       try {
         port = await navigator.serial.requestPort({ filters: KYO_DEVICE_FILTERS })
@@ -455,8 +369,21 @@ function App() {
     current = deviceRef.current
     if (ok && current) return current
 
-    // The download-mode identity may need its one-time pairing; connect()
-    // shows the pairing notice in that case.
+    // The download-mode identity may need its one-time pairing. Try the
+    // picker right away in case the click's activation is still alive;
+    // otherwise connect() has already shown the pairing notice, whose button
+    // provides a fresh gesture.
+    if (!(await findGrantedDownloadPort())) {
+      try {
+        const picked = await navigator.serial.requestPort({ filters: KYO_DEVICE_FILTERS })
+        appendLog('Connecting to the download-mode port…')
+        const retryOk = await connect({ port: picked, resetMode: 'no-reset' })
+        current = deviceRef.current
+        if (retryOk && current) return current
+      } catch {
+        // Activation expired or user cancelled — the pairing notice covers it.
+      }
+    }
     setStatus('idle')
     return null
   }, [appendLog, connect])
@@ -471,86 +398,25 @@ function App() {
     await current?.disconnect()
   }, [])
 
-  const ingestFiles = useCallback(
-    async (fileList: FileList | File[]) => {
-      const all = Array.from(fileList)
-      const bins = all.filter((file) => file.name.toLowerCase().endsWith('.bin'))
-      const usable = bins.filter((file) => file.size > 0)
-
-      if (usable.length === 0) {
-        setError('Choose a non-empty .bin firmware file.')
-        return
-      }
-
-      try {
-        const loaded = await Promise.all(
-          usable.map(async (file) => ({
-            id: createId(),
-            name: file.name,
-            size: file.size,
-            data: new Uint8Array(await file.arrayBuffer()),
-            // Infer from the filename for both single and multi-file drops, so
-            // dropping firmware.bin alone does not silently target 0x0 and
-            // overwrite the bootloader.
-            address: guessAddress(file.name, device?.bootloaderOffset),
-            autoAddress: true,
-          })),
-        )
-        setFirmware((previous) => [...previous, ...loaded])
-        setError(
-          usable.length !== all.length
-            ? 'Some files were skipped — only non-empty .bin images are supported.'
-            : null,
-        )
-      } catch (caught) {
-        setError(describeError(caught))
-      }
-    },
-    [device?.bootloaderOffset],
-  )
-
-  const handleFilesChosen = useCallback(
-    (event: ChangeEvent<HTMLInputElement>) => {
-      if (event.target.files) void ingestFiles(event.target.files)
-      event.target.value = ''
-    },
-    [ingestFiles],
-  )
-
-  const handleDrop = useCallback(
-    (event: DragEvent<HTMLLabelElement>) => {
-      event.preventDefault()
-      setDragging(false)
-      if (busy) return
-      if (event.dataTransfer.files.length > 0) void ingestFiles(event.dataTransfer.files)
-    },
-    [busy, ingestFiles],
-  )
-
-  const removeFile = useCallback((id: string) => {
-    setFirmware((previous) => previous.filter((file) => file.id !== id))
-  }, [])
-
   const handleFlash = useCallback(async () => {
-    if (firmware.length === 0 || busy) return
+    if (!selectedVersion || busy) return
+
+    const version = FIRMWARE_VERSIONS.find((item) => item.version === selectedVersion)
+    if (!version) {
+      setError('Select a firmware version first.')
+      return
+    }
 
     // Upload connects and enters download mode entirely automatically.
     const current = await ensureConnected()
     if (!current) return
 
-    const planned: Array<{ name: string; data: Uint8Array; address: number }> = []
-    for (const file of firmware) {
-      const address = parseAddress(file.address)
-      if (address === null) {
-        setError(`Enter a valid hex address for ${file.name}.`)
-        return
-      }
-      if (address % 0x1000 !== 0) {
-        setError(`The flash address for ${file.name} must be 4 KB aligned.`)
-        return
-      }
-      planned.push({ name: file.name, data: file.data, address })
-    }
+    // The application image goes to the standard ESP32 app slot; the bundled
+    // bootloader and partition table are added below when not covered.
+    const appData = await fetchBundledImage(version)
+    const planned: Array<{ name: string; data: Uint8Array; address: number }> = [
+      { name: version.name, data: appData, address: 0x10000 },
+    ]
 
     setError(null)
     setStatus('flashing')
@@ -662,13 +528,7 @@ function App() {
         setDevice(null)
       }
     }
-  }, [appendLog, busy, ensureConnected, firmware])
-
-  const resetAfterSuccess = useCallback(() => {
-    setStatus('idle')
-    setProgress(null)
-    setError(null)
-  }, [])
+  }, [appendLog, busy, ensureConnected, selectedVersion])
 
   const progressPercent = Math.round(progress?.percent ?? 0)
 
@@ -731,11 +591,8 @@ function App() {
             </span>
             <div>
               <strong>Update complete</strong>
-              <p>Every image was written and verified. Your device is restarting.</p>
+              <p>Every image was written and verified. Your device is running the new firmware.</p>
             </div>
-            <button type="button" className="btn btn-quiet" onClick={resetAfterSuccess}>
-              Flash another device
-            </button>
           </div>
         )}
 
@@ -887,100 +744,34 @@ function App() {
                 2
               </span>
               <div className="card-title">
-                <h2 id="firmware-heading">Choose firmware</h2>
-                <p>Select the application image (firmware.bin).</p>
+                <h2 id="firmware-heading">Firmware version</h2>
+                <p>Updates are added to src/lib/firmware when you build them.</p>
               </div>
-              <span className={`pill ${firmware.length > 0 ? 'pill-on' : ''}`}>
-                {firmware.length} file{firmware.length === 1 ? '' : 's'}
+              <span className={`pill ${selectedVersion ? 'pill-on' : ''}`}>
+                {selectedVersion ?? 'none'}
               </span>
             </header>
 
             <div className="card-body">
-              <label
-                className={`dropzone ${dragging ? 'is-dragging' : ''} ${busy ? 'is-disabled' : ''}`}
-                tabIndex={busy ? -1 : 0}
-                onKeyDown={(event) => {
-                  if (busy) return
-                  if (event.key === 'Enter' || event.key === ' ') {
-                    event.preventDefault()
-                    fileInputRef.current?.click()
-                  }
-                }}
-                onDragEnter={(event) => {
-                  event.preventDefault()
-                  if (!busy) setDragging(true)
-                }}
-                onDragOver={(event) => event.preventDefault()}
-                onDragLeave={(event) => {
-                  event.preventDefault()
-                  setDragging(false)
-                }}
-                onDrop={handleDrop}
-              >
-                <input
-                  ref={fileInputRef}
-                  className="visually-hidden"
-                  type="file"
-                  accept=".bin,application/octet-stream"
-                  multiple
-                  tabIndex={-1}
-                  onChange={handleFilesChosen}
-                  disabled={busy}
-                />
-                <span className="drop-icon" aria-hidden="true">
-                  <svg viewBox="0 0 24 24" width="26" height="26" fill="none">
-                    <path
-                      d="M12 16V4m0 0L7.5 8.5M12 4l4.5 4.5M5 16v2a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-2"
-                      stroke="currentColor"
-                      strokeWidth="1.7"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                    />
-                  </svg>
-                </span>
-                <span className="drop-title">
-                  Drop firmware here or <span className="link">browse</span>
-                </span>
-                <span className="drop-sub">
-                  .bin only · usually just firmware.bin; merged images also work
-                </span>
-              </label>
-
-              {firmware.length > 0 && (
-                <ul className="file-list">
-                  {firmware.map((file) => {
-                    return (
-                      <li className="file-row" key={file.id}>
-                        <div className="file-main">
-                          <span className="file-badge" aria-hidden="true">
-                            BIN
-                          </span>
-                          <div className="file-meta">
-                            <strong title={file.name}>{file.name}</strong>
-                            <span>{formatBytes(file.size)}</span>
-                          </div>
-                        </div>
-
-                        <button
-                          type="button"
-                          className="icon-button"
-                          onClick={() => removeFile(file.id)}
-                          disabled={busy}
-                          aria-label={`Remove ${file.name}`}
-                        >
-                          ×
-                        </button>
-                      </li>
-                    )
-                  })}
-                </ul>
-              )}
-
-              {BUNDLED_NAMES.length > 0 && (
-                <p className="hint bundled-hint">
-                  Bundled board images are added automatically when your selection does not
-                  already contain them: <strong>{BUNDLED_NAMES.join(', ')}</strong>. You only
-                  need to choose the application image.
+              {FIRMWARE_VERSIONS.length > 0 ? (
+                <label className="field">
+                  <span>Version</span>
+                  <select
+                    value={selectedVersion ?? ''}
+                    onChange={(event) => setSelectedVersion(event.target.value)}
+                    disabled={busy}
+                  >
+                    {FIRMWARE_VERSIONS.map((version) => (
+                      <option key={version.version} value={version.version}>
+                        {version.version}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              ) : (
+                <p className="notice">
+                  <strong>No firmware versions found.</strong> Add one under{' '}
+                  <code>src/lib/firmware/&lt;version&gt;/firmware.bin</code> and rebuild.
                 </p>
               )}
 
@@ -989,13 +780,6 @@ function App() {
                   <strong>bootloader.bin is missing from src/lib.</strong> App-only updates
                   still work on a device that already has a bootloader, but a fully erased
                   chip cannot be recovered until you add it.
-                </p>
-              )}
-
-              {firmware.length > 0 && (
-                <p className="total-line">
-                  {firmware.length} selected image{firmware.length === 1 ? '' : 's'} ·{' '}
-                  {formatBytes(totalSize)}
                 </p>
               )}
             </div>
@@ -1062,8 +846,8 @@ function App() {
               <p className="hint centered">
                 {!supported
                   ? 'Use a desktop browser with Web Serial support.'
-                  : firmware.length === 0
-                    ? 'Choose a firmware file first.'
+                  : !selectedVersion
+                    ? 'Choose a firmware version first.'
                     : !connected
                       ? 'Bootloader mode happens automatically when you flash.'
                       : 'Keep the cable connected until the device restarts.'}
