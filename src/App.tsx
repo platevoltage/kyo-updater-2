@@ -9,6 +9,7 @@ import {
   isPortLostError,
   isPortPresent,
   isUserCancellation,
+  pingKyo,
   requestBootloaderMode,
   waitForBootloaderPort,
   type DeviceInfo,
@@ -75,6 +76,21 @@ function App() {
   // happens when the user flashes.
   const [available, setAvailable] = useState(false)
 
+  // Result of a manual "Test ping" press: the raw KYOping outcome.
+  const [pingResult, setPingResult] = useState<string | null>(null)
+  const [pinging, setPinging] = useState(false)
+
+  const appendLog = useCallback((chunk: string) => {
+    const combined = logBufferRef.current + chunk
+    const lines = combined.split(/\r\n|\r|\n/)
+    logBufferRef.current = lines.pop() ?? ''
+    const completed = lines.filter((line) => line.trim().length > 0)
+    if (completed.length > 0) {
+      setLog((previous) => [...previous, ...completed].slice(-MAX_LOG_LINES))
+    }
+    setLogTail(logBufferRef.current)
+  }, [])
+
   const refreshAvailability = useCallback(async () => {
     if (!('serial' in navigator)) return
     // When a session is open the device is obviously present.
@@ -95,13 +111,43 @@ function App() {
     }
   }, [])
 
+  /** Print a diagnostic snapshot into the activity log. */
+  const logState = useCallback(async () => {
+    appendLog('[info] ——— status ———')
+    appendLog(
+      `[info] Web Serial: ${'serial' in navigator ? 'supported' : 'NOT supported'}`,
+    )
+    try {
+      const ports = await navigator.serial.getPorts()
+      appendLog(`[info] Paired ports: ${ports.length}`)
+      for (const port of ports) {
+        try {
+          const info = port.getInfo()
+          appendLog(
+            `[info]   paired: VendorID 0x${(info.usbVendorId ?? 0).toString(16)} ProductID 0x${(info.usbProductId ?? 0).toString(16)}`,
+          )
+        } catch {
+          appendLog('[info]   paired: (unreadable port)')
+        }
+      }
+    } catch {
+      appendLog('[info] Could not list paired ports')
+    }
+    appendLog(`[info] KYO link: ${available ? 'available' : 'not detected'}`)
+    appendLog(
+      `[info] Firmware versions: ${FIRMWARE_VERSIONS.map((v) => v.version).join(', ') || 'none'}` +
+        ` (selected: ${selectedVersion ?? 'none'})`,
+    )
+  }, [appendLog, available, selectedVersion])
+
   useEffect(() => {
     if (!('serial' in navigator)) return
     // Defer the first check so no state is set synchronously in the effect.
     const initial = setTimeout(() => {
-      void refreshAvailability()
+      void refreshAvailability().then(() => logState())
     }, 0)
-    const onChange = (): void => {
+    const onChange = (event: Event): void => {
+      appendLog(`[info] OS event: device ${event.type}`)
       void refreshAvailability()
     }
     navigator.serial.addEventListener('connect', onChange)
@@ -111,18 +157,7 @@ function App() {
       navigator.serial.removeEventListener('connect', onChange)
       navigator.serial.removeEventListener('disconnect', onChange)
     }
-  }, [refreshAvailability])
-
-  const appendLog = useCallback((chunk: string) => {
-    const combined = logBufferRef.current + chunk
-    const lines = combined.split(/\r\n|\r|\n/)
-    logBufferRef.current = lines.pop() ?? ''
-    const completed = lines.filter((line) => line.trim().length > 0)
-    if (completed.length > 0) {
-      setLog((previous) => [...previous, ...completed].slice(-MAX_LOG_LINES))
-    }
-    setLogTail(logBufferRef.current)
-  }, [])
+  }, [refreshAvailability, logState, appendLog])
 
   useEffect(() => {
     const node = logScrollRef.current
@@ -299,11 +334,13 @@ function App() {
       const existing = await findGrantedAppPort()
       if (existing && (await isPortPresent(existing))) {
         await refreshAvailability()
+        await logState()
         setStatus('idle')
         return
       }
       await navigator.serial.requestPort({ filters: KYO_DEVICE_FILTERS })
       await refreshAvailability()
+      await logState()
       setStatus('idle')
     } catch (caught) {
       if (isUserCancellation(caught)) {
@@ -313,7 +350,7 @@ function App() {
       setError(describeError(caught))
       setStatus('idle')
     }
-  }, [refreshAvailability])
+  }, [refreshAvailability, logState])
 
   const handleConnectBootloaderPort = useCallback(async () => {
     try {
@@ -413,6 +450,36 @@ function App() {
     setStatus('idle')
     return null
   }, [appendLog, connect])
+
+  /**
+   * Manual ping test: send "KYOping" to the paired KYO link once and show
+   * exactly what came back. For debugging the protocol — the automatic flow
+   * does not depend on it.
+   */
+  const handleTestPing = useCallback(async () => {
+    setError(null)
+    setPingResult(null)
+    const port = await findGrantedAppPort()
+    if (!port) {
+      setPingResult('No paired port — pair the KYO link first.')
+      return
+    }
+    setPinging(true)
+    try {
+      const ping = await pingKyo(port, appendLog)
+      setPingResult(
+        ping.present
+          ? ping.reply
+            ? `Reply: "${ping.reply}"`
+            : 'Device present, no reply'
+          : 'Port open failed — device absent?',
+      )
+    } catch (error) {
+      setPingResult(`Ping failed: ${error instanceof Error ? error.message : String(error)}`)
+    } finally {
+      setPinging(false)
+    }
+  }, [appendLog])
 
   const handleDisconnect = useCallback(async () => {
     const current = deviceRef.current
@@ -753,6 +820,26 @@ function App() {
                     </div>
                   )}
                 </dl>
+              )}
+
+              {!connected && supported && (
+                <div className="connect-extra">
+                  <div className="connect-actions">
+                    <button
+                      type="button"
+                      className="btn btn-quiet"
+                      onClick={() => void handleTestPing()}
+                      disabled={pinging || busy}
+                    >
+                      {pinging ? 'Pinging…' : 'Test ping'}
+                    </button>
+                  </div>
+                  <p className="hint">
+                    {pingResult
+                      ? pingResult
+                      : 'Sends "KYOping" to the paired device once and shows the reply.'}
+                  </p>
+                </div>
               )}
 
               {device?.secureDownloadMode && (

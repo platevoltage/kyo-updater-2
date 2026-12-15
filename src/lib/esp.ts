@@ -234,6 +234,143 @@ function md5Hex(data: Uint8Array): string {
   return out
 }
 
+export interface KyoPingResult {
+  /** True when the port opened — the device is attached. */
+  present: boolean
+  /** Last non-empty console reply (echo stripped), or null if it said nothing. */
+  reply: string | null
+}
+
+/**
+ * Ask the running firmware for its status: open the port, send "KYOping" and
+ * collect the reply. Never resets the device — this only speaks to the
+ * application console. A device in download mode opens fine but will not
+ * answer, which the caller treats as "present, silent".
+ *
+ * Matches the working terminal recipe: DTR must be asserted (the IDF
+ * USB-Serial/JTAG console withholds output otherwise) and the command is
+ * "KYOping\n". Each read is raced against the deadline because Web Serial
+ * reads never time out on their own.
+ */
+export async function pingKyo(
+  port: SerialPort,
+  onLog?: (message: string) => void,
+  timeoutMs = 1000,
+): Promise<KyoPingResult> {
+  const log = (message: string): void => {
+    onLog?.(message)
+    console.log('[ping]', message)
+  }
+  let identity = ''
+  try {
+    const info = port.getInfo()
+    identity = ` (VendorID 0x${(info.usbVendorId ?? 0).toString(16)} ProductID 0x${(info.usbProductId ?? 0).toString(16)})`
+  } catch {
+    // Identity unavailable; probe anyway.
+  }
+  log(`Probing port${identity}…`)
+  try {
+    await port.open({ baudRate: 115200 })
+  } catch (error) {
+    log(`Open failed: ${error instanceof Error ? error.message : String(error)}`)
+    return { present: false, reply: null }
+  }
+  log('Port opened at 115200')
+  let reply: string | null = null
+  try {
+    try {
+      // The console withholds output until DTR is asserted — this is why a
+      // bare terminal session sees replies and a naive Web Serial probe does
+      // not.
+      await port.setSignals({ dataTerminalReady: true, requestToSend: false })
+      log('DTR asserted (console output enabled)')
+    } catch (error) {
+      log(`setSignals failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+
+    try {
+      const writer = port.writable?.getWriter()
+      if (writer) {
+        await writer.write(new TextEncoder().encode('KYOping\n'))
+        writer.releaseLock()
+        log('Sent "KYOping\\n" (8 bytes)')
+      } else {
+        log('Port has no writable stream')
+      }
+    } catch (error) {
+      log(`Write failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+
+    const reader = port.readable?.getReader()
+    if (!reader) {
+      log('Port has no readable stream')
+    } else {
+      let text = ''
+      let chunks = 0
+      const deadline = Date.now() + timeoutMs
+      for (;;) {
+        const remaining = deadline - Date.now()
+        if (remaining <= 0) {
+          log('Read window elapsed')
+          break
+        }
+        let timer: ReturnType<typeof setTimeout> | undefined
+        const timedOut = new Promise<'timeout'>((resolve) => {
+          timer = setTimeout(() => resolve('timeout'), remaining)
+        })
+        let outcome: ReadableStreamReadResult<Uint8Array> | 'timeout'
+        try {
+          outcome = await Promise.race([reader.read(), timedOut])
+        } catch (error) {
+          log(`Read failed: ${error instanceof Error ? error.message : String(error)}`)
+          break
+        } finally {
+          if (timer !== undefined) clearTimeout(timer)
+        }
+        if (outcome === 'timeout') {
+          log('No data within the window')
+          break
+        }
+        if (outcome.done) {
+          log('Stream ended')
+          break
+        }
+        if (outcome.value) {
+          chunks += 1
+          const decoded = new TextDecoder().decode(outcome.value)
+          text += decoded
+          log(`Read ${outcome.value.length} bytes: ${JSON.stringify(decoded)}`)
+        }
+      }
+      try {
+        await reader.cancel()
+      } catch {
+        // Stream already closed.
+      }
+      try {
+        reader.releaseLock()
+      } catch {
+        // Stream already closed.
+      }
+      log(`Collected ${chunks} chunk(s), ${text.length} chars`)
+      const lines = text
+        .split(/\r\n|\r|\n/)
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0 && !line.includes('KYOping'))
+      reply = lines.length > 0 ? lines[lines.length - 1] : null
+      log(reply ? `Reply: "${reply}"` : 'No reply line (after stripping the echo)')
+    }
+  } finally {
+    try {
+      await port.close()
+      log('Port closed')
+    } catch (error) {
+      log(`Close failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+  return { present: true, reply }
+}
+
 /** Parse the flash size string reported by esptool-js ("8MB") into bytes. */
 function flashSizeBytes(value: string | undefined): number | null {
   if (!value) return null
@@ -434,8 +571,8 @@ export class EspDevice {
         bootLoopNoted = true
         options.onLog(
           'The chip keeps rebooting because its flash has no valid image (the ROM prints ' +
-            '"invalid header"). The app keeps retrying the reset until it catches a boot ' +
-            'window — keep the device plugged in.',
+          '"invalid header"). The app keeps retrying the reset until it catches a boot ' +
+          'window — keep the device plugged in.',
         )
       }
     }
@@ -633,7 +770,7 @@ export class EspDevice {
         if (image.address + image.data.length > flashBytes) {
           throw new Error(
             `${image.data.length} bytes at 0x${image.address.toString(16)} do not fit in ` +
-              `the detected ${this.info.flashSize} flash.`,
+            `the detected ${this.info.flashSize} flash.`,
           )
         }
       }
@@ -720,7 +857,7 @@ export class EspDevice {
       } catch (error) {
         log(
           `Watchdog reset failed: ${error instanceof Error ? error.message : String(error)}` +
-            ' — falling back to the EN pulse.',
+          ' — falling back to the EN pulse.',
         )
       }
     }
