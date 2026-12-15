@@ -991,13 +991,13 @@ function App() {
           </section>
         )}
       </main>
-
+{/* 
       <footer className="site-footer">
         <p>
           Works in Chrome and Edge on desktop over HTTPS or localhost. Firmware stays on
           your computer and is written directly over USB.
         </p>
-      </footer>
+      </footer> */}
     </div>
   )
 }
