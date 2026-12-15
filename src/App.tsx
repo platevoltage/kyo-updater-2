@@ -46,6 +46,18 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
 }
 
+/**
+ * The firmware answers "KYO LINK - v1.0.2" to KYOping: a fixed prefix that
+ * proves the reply came from a KYO link, followed by the version number.
+ * Returns just the version number, or null when the reply is unexpected.
+ */
+const KYO_REPLY_PATTERN = /^KYO LINK - v(\d+(?:\.\d+)*)$/
+
+function parseKyoReply(reply: string): string | null {
+  const match = KYO_REPLY_PATTERN.exec(reply.trim())
+  return match ? match[1] : null
+}
+
 function App() {
   const [status, setStatus] = useState<Status>('idle')
   const [device, setDevice] = useState<DeviceInfo | null>(null)
@@ -53,7 +65,6 @@ function App() {
   const [selectedVersion, setSelectedVersion] = useState<string | null>(
     FIRMWARE_VERSIONS[FIRMWARE_VERSIONS.length - 1]?.version ?? null,
   )
-  const [bootloaderReady, setBootloaderReady] = useState(false)
   const [progress, setProgress] = useState<ProgressState | null>(null)
   const [log, setLog] = useState<string[]>([])
   // Tail of the log that has not been terminated by a newline yet. esptool's
@@ -78,10 +89,10 @@ function App() {
   const [available, setAvailable] = useState(false)
   // The firmware's own version reply to "KYOping", when it answers.
   const [pingReply, setPingReply] = useState<string | null>(null)
+  // Chip state: checking while the probe runs, ok with a version, error when
+  // the device answered nothing usable.
+  const [versionState, setVersionState] = useState<'idle' | 'checking' | 'ok' | 'error'>('idle')
 
-  // Result of a manual "Test ping" press: the raw KYOping outcome.
-  const [pingResult, setPingResult] = useState<string | null>(null)
-  const [pinging, setPinging] = useState(false)
 
   const appendLog = useCallback((chunk: string) => {
     const combined = logBufferRef.current + chunk
@@ -97,10 +108,12 @@ function App() {
   const refreshAvailability = useCallback(async () => {
     if (!('serial' in navigator)) return
     // When a session is open the device is obviously present (and in download
-    // mode — it will not answer KYOping, so no version query).
+    // mode — it will not answer KYOping, so no version query; the chip info
+    // is shown instead).
     if (deviceRef.current) {
       setAvailable(true)
       setPingReply(null)
+      setVersionState('idle')
       return
     }
     try {
@@ -108,11 +121,13 @@ function App() {
       if (!granted) {
         setAvailable(false)
         setPingReply(null)
+        setVersionState('idle')
         return
       }
       // A freshly plugged-in device is also a freshly powered-on one: the
       // firmware takes a moment to boot before its console can answer
       // KYOping. Retry before concluding anything.
+      setVersionState('checking')
       let ping: KyoPingResult = { present: false, reply: null }
       for (let attempt = 1; attempt <= 3; attempt += 1) {
         if (attempt > 1) {
@@ -122,11 +137,28 @@ function App() {
         ping = await pingKyo(granted, attempt === 1 ? appendLog : undefined)
         if (ping.present && ping.reply) break
       }
-      setAvailable(ping.present)
-      setPingReply(ping.present ? ping.reply : null)
+      if (!ping.present) {
+        setAvailable(false)
+        setPingReply(null)
+        setVersionState('idle')
+        return
+      }
+      setAvailable(true)
+      const version = ping.reply ? parseKyoReply(ping.reply) : null
+      if (ping.reply && version === null) {
+        appendLog(`[ping] Unexpected reply, ignoring: "${ping.reply}"`)
+      }
+      if (version) {
+        setPingReply(version)
+        setVersionState('ok')
+      } else {
+        setPingReply(null)
+        setVersionState('error')
+      }
     } catch {
       setAvailable(false)
       setPingReply(null)
+      setVersionState('error')
     }
   }, [appendLog])
 
@@ -213,8 +245,13 @@ function App() {
             : device
               ? 'Connected'
               : available
-                ? 'Available'
+                ? 'Ready'
                 : 'Not connected'
+
+  // Green when the device is known to be there, accent while busy, muted
+  // otherwise.
+  const statusPillTone =
+    connected || available || status === 'success' ? 'pill-on' : ''
 
   const connect = useCallback(
     async (overrides?: { port?: SerialPort; resetMode?: ResetMode }): Promise<boolean> => {
@@ -238,7 +275,6 @@ function App() {
         deviceRef.current = nextDevice
         setDevice(nextDevice.info)
         setStatus('connected')
-        setBootloaderReady(false)
         return true
       }
 
@@ -280,7 +316,6 @@ function App() {
           // change the peripheral handles itself).
           appendLog('Native USB port — rebooting the device into download mode…')
           const previous = await requestBootloaderMode(port)
-          setBootloaderReady(true)
           const romPort = await waitForBootloaderPort(previous, 4000)
           if (romPort) {
             appendLog('Found the download-mode port — connecting…')
@@ -291,8 +326,6 @@ function App() {
             // re-enumerating.
             return await finishConnect(previous, 'no-reset')
           } catch {
-            // The download-mode port is a different USB device. The browser
-            // needs permission for it once; the notice below covers that.
             setStatus('idle')
             return false
           }
@@ -311,12 +344,11 @@ function App() {
         // re-enumeration instead of showing an error.
         if (isPortLostError(caught)) {
           appendLog('The device rebooted while connecting — looking for the download-mode port…')
-          setBootloaderReady(true)
           const romPort = port ? await waitForBootloaderPort(port, 5000) : null
           if (romPort) {
             appendLog('Found the download-mode port — connecting…')
             try {
-              return await finishConnect(romPort, 'auto')
+              return await finishConnect(romPort, 'no-reset')
             } catch {
               setStatus('idle')
               return false
@@ -324,10 +356,9 @@ function App() {
           }
           try {
             // The port object may have survived after all; try it once more.
-            if (port) return await finishConnect(port, 'auto')
+            if (port) return await finishConnect(port, 'no-reset')
           } catch {
-            // The download-mode port needs permission once; the notice below
-            // explains how to finish.
+            // Genuinely unreachable; the caller's recovery handles it.
           }
           setStatus('idle')
           return false
@@ -370,22 +401,6 @@ function App() {
       setStatus('idle')
     }
   }, [refreshAvailability, logState])
-
-  const handleConnectBootloaderPort = useCallback(async () => {
-    try {
-      const port = await navigator.serial.requestPort({
-        filters: KYO_DEVICE_FILTERS,
-      })
-      await connect({ port, resetMode: 'no-reset' })
-    } catch (caught) {
-      if (isUserCancellation(caught)) {
-        setStatus('idle')
-        return
-      }
-      setError(describeError(caught))
-      setStatus('idle')
-    }
-  }, [connect])
 
   /**
    * Connect to the KYO link for an upload or reset, entirely automatically.
@@ -442,7 +457,6 @@ function App() {
         return null
       }
     }
-    setBootloaderReady(true)
 
     // Follow the device to its download-mode port — often the same object.
     const romPort = (await waitForBootloaderPort(port, 4000)) ?? port
@@ -451,54 +465,38 @@ function App() {
     current = deviceRef.current
     if (ok && current) return current
 
-    // The download-mode identity may need its one-time pairing. Try the
-    // picker right away in case the click's activation is still alive;
-    // otherwise connect() has already shown the pairing notice, whose button
-    // provides a fresh gesture.
-    if (!(await findGrantedDownloadPort())) {
+    // The upload did not reach download mode — cancelled, stale port handle,
+    // or the ROM went silent. Never leave the device stuck in boot mode:
+    // keep trying to reach it through the surviving port object and reset it
+    // back to run mode over the protocol (same watchdog reset as flash-end).
+    appendLog('Returning the device to run mode…')
+    let rescued = false
+    for (let attempt = 0; attempt < 4 && !rescued; attempt += 1) {
+      if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 700))
       try {
-        const picked = await navigator.serial.requestPort({ filters: KYO_DEVICE_FILTERS })
-        appendLog('Connecting to the download-mode port…')
-        const retryOk = await connect({ port: picked, resetMode: 'no-reset' })
-        current = deviceRef.current
-        if (retryOk && current) return current
+        const rescue = await EspDevice.connect({
+          baudRate: 115200,
+          resetMode: 'no-reset',
+          port: romPort,
+          onLog: appendLog,
+        })
+        await rescue.reboot(appendLog)
+        await rescue.disconnect()
+        rescued = true
       } catch {
-        // Activation expired or user cancelled — the pairing notice covers it.
+        // The ROM device may still be re-enumerating; retry on the same
+        // object, which usually rebinds on macOS.
       }
+    }
+    if (rescued) {
+      appendLog('Device returned to run mode.')
+    } else {
+      appendLog('Could not reset the device automatically — replug the KYO link to reboot it.')
     }
     setStatus('idle')
     return null
   }, [appendLog, connect])
 
-  /**
-   * Manual ping test: send "KYOping" to the paired KYO link once and show
-   * exactly what came back. For debugging the protocol — the automatic flow
-   * does not depend on it.
-   */
-  const handleTestPing = useCallback(async () => {
-    setError(null)
-    setPingResult(null)
-    const port = await findGrantedAppPort()
-    if (!port) {
-      setPingResult('No paired port — pair the KYO link first.')
-      return
-    }
-    setPinging(true)
-    try {
-      const ping = await pingKyo(port, appendLog)
-      setPingResult(
-        ping.present
-          ? ping.reply
-            ? `Reply: "${ping.reply}"`
-            : 'Device present, no reply'
-          : 'Port open failed — device absent?',
-      )
-    } catch (error) {
-      setPingResult(`Ping failed: ${error instanceof Error ? error.message : String(error)}`)
-    } finally {
-      setPinging(false)
-    }
-  }, [appendLog])
 
   const handleDisconnect = useCallback(async () => {
     const current = deviceRef.current
@@ -506,7 +504,6 @@ function App() {
     setDevice(null)
     setStatus('idle')
     setProgress(null)
-    setBootloaderReady(false)
     await current?.disconnect()
   }, [])
 
@@ -718,10 +715,29 @@ function App() {
                 <h2 id="connect-heading">KYO link</h2>
                 <p>Plug it in with a USB cable that carries data.</p>
               </div>
-              <span className={`pill ${connected ? 'pill-on' : ''} ${busy ? 'pill-busy' : ''}`}>
-                <span className="dot" aria-hidden="true" />
-                {statusLabel}
-              </span>
+              <div className="head-badges">
+                <span className={`pill ${statusPillTone} ${busy ? 'pill-busy' : ''}`}>
+                  <span className="dot" aria-hidden="true" />
+                  {statusLabel}
+                </span>
+                {versionState !== 'idle' && (
+                  <span
+                    className={`chip ${
+                      versionState === 'ok'
+                        ? 'chip-ok'
+                        : versionState === 'checking'
+                          ? 'chip-checking'
+                          : 'chip-error'
+                    }`}
+                  >
+                    {versionState === 'ok'
+                      ? `v${pingReply}`
+                      : versionState === 'checking'
+                        ? 'detecting version'
+                        : 'version unknown'}
+                  </span>
+                )}
+              </div>
             </header>
 
             <div className="card-body">
@@ -731,16 +747,14 @@ function App() {
                     {device
                       ? device.description
                       : available
-                        ? pingReply
-                          ? `KYO link — ${pingReply}`
-                          : 'KYO link available'
+                        ? 'KYO link'
                         : 'No KYO link detected'}
                   </strong>
                   <span>
                     {device
                       ? 'Bootloader connected. Ready to flash.'
                       : available
-                        ? 'Press Flash firmware — download mode happens automatically.'
+                        ? 'Press Flash firmware.'
                         : 'Plug the KYO link in over USB, then pair it once.'}
                   </span>
                 </div>
@@ -756,12 +770,7 @@ function App() {
                       Disconnect
                     </button>
                   </div>
-                ) : available ? (
-                  <span className="pill pill-on">
-                    <span className="dot" aria-hidden="true" />
-                    Ready
-                  </span>
-                ) : (
+                ) : !available ? (
                   <button
                     type="button"
                     className="btn btn-primary"
@@ -790,25 +799,8 @@ function App() {
                     )}
                     {status === 'connecting' ? 'Pairing…' : 'Pair KYO link'}
                   </button>
-                )}
+                ) : null}
               </div>
-
-              {bootloaderReady && !connected && (
-                <div className="notice connect-notice">
-                  <p>
-                    The device was reset at 1200 baud. Select the new download-mode port
-                    (often <code>usbmodem1101</code>) to finish connecting.
-                  </p>
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    onClick={() => void handleConnectBootloaderPort()}
-                    disabled={busy}
-                  >
-                    Select download-mode port
-                  </button>
-                </div>
-              )}
 
               {device && (
                 <dl className="device-grid">
@@ -843,25 +835,6 @@ function App() {
                 </dl>
               )}
 
-              {!connected && supported && (
-                <div className="connect-extra">
-                  <div className="connect-actions">
-                    <button
-                      type="button"
-                      className="btn btn-quiet"
-                      onClick={() => void handleTestPing()}
-                      disabled={pinging || busy}
-                    >
-                      {pinging ? 'Pinging…' : 'Test ping'}
-                    </button>
-                  </div>
-                  <p className="hint">
-                    {pingResult
-                      ? pingResult
-                      : 'Sends "KYOping" to the paired device once and shows the reply.'}
-                  </p>
-                </div>
-              )}
 
               {device?.secureDownloadMode && (
                 <p className="notice">
@@ -879,11 +852,8 @@ function App() {
               </span>
               <div className="card-title">
                 <h2 id="firmware-heading">Firmware version</h2>
-                <p>Updates are added to src/lib/firmware when you build them.</p>
+ 
               </div>
-              <span className={`pill ${selectedVersion ? 'pill-on' : ''}`}>
-                {selectedVersion ?? 'none'}
-              </span>
             </header>
 
             <div className="card-body">
@@ -909,14 +879,6 @@ function App() {
                 </p>
               )}
 
-              {!connected && available && pingReply && (
-                <p className="hint bundled-hint">
-                  Device reports: <strong>{pingReply}</strong>
-                  {selectedVersion && !pingReply.includes(selectedVersion)
-                    ? ` — the selected version is ${selectedVersion}; flashing anyway.`
-                    : '.'}
-                </p>
-              )}
 
               {!bundledBootloader && (
                 <p className="notice">
@@ -935,7 +897,6 @@ function App() {
               </span>
               <div className="card-title">
                 <h2 id="flash-heading">Flash it</h2>
-                <p>The firmware is verified after it is written.</p>
               </div>
               <span className={`pill ${flashing ? 'pill-busy' : connected ? 'pill-on' : ''}`}>
                 {flashing ? 'In progress' : connected ? 'Ready' : 'Waiting'}
