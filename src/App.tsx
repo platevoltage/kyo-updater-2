@@ -14,6 +14,7 @@ import {
   waitForBootloaderPort,
   type DeviceInfo,
   type FlashImage,
+  type KyoPingResult,
   type ResetMode,
 } from './lib/esp'
 import {
@@ -75,6 +76,8 @@ function App() {
   // the device. Opening (and with it the 1200 baud reboot into download mode)
   // happens when the user flashes.
   const [available, setAvailable] = useState(false)
+  // The firmware's own version reply to "KYOping", when it answers.
+  const [pingReply, setPingReply] = useState<string | null>(null)
 
   // Result of a manual "Test ping" press: the raw KYOping outcome.
   const [pingResult, setPingResult] = useState<string | null>(null)
@@ -93,23 +96,39 @@ function App() {
 
   const refreshAvailability = useCallback(async () => {
     if (!('serial' in navigator)) return
-    // When a session is open the device is obviously present.
+    // When a session is open the device is obviously present (and in download
+    // mode — it will not answer KYOping, so no version query).
     if (deviceRef.current) {
       setAvailable(true)
+      setPingReply(null)
       return
     }
     try {
       const granted = await findGrantedDownloadPort()
       if (!granted) {
         setAvailable(false)
+        setPingReply(null)
         return
       }
-      // Grant records can outlive the device; verify it is actually attached.
-      setAvailable(await isPortPresent(granted))
+      // A freshly plugged-in device is also a freshly powered-on one: the
+      // firmware takes a moment to boot before its console can answer
+      // KYOping. Retry before concluding anything.
+      let ping: KyoPingResult = { present: false, reply: null }
+      for (let attempt = 1; attempt <= 3; attempt += 1) {
+        if (attempt > 1) {
+          appendLog(`[ping] Attempt ${attempt} after settling…`)
+          await new Promise((resolve) => setTimeout(resolve, 800))
+        }
+        ping = await pingKyo(granted, attempt === 1 ? appendLog : undefined)
+        if (ping.present && ping.reply) break
+      }
+      setAvailable(ping.present)
+      setPingReply(ping.present ? ping.reply : null)
     } catch {
       setAvailable(false)
+      setPingReply(null)
     }
-  }, [])
+  }, [appendLog])
 
   /** Print a diagnostic snapshot into the activity log. */
   const logState = useCallback(async () => {
@@ -712,7 +731,9 @@ function App() {
                     {device
                       ? device.description
                       : available
-                        ? 'KYO link available'
+                        ? pingReply
+                          ? `KYO link — ${pingReply}`
+                          : 'KYO link available'
                         : 'No KYO link detected'}
                   </strong>
                   <span>
@@ -885,6 +906,15 @@ function App() {
                 <p className="notice">
                   <strong>No firmware versions found.</strong> Add one under{' '}
                   <code>src/lib/firmware/&lt;version&gt;/firmware.bin</code> and rebuild.
+                </p>
+              )}
+
+              {!connected && available && pingReply && (
+                <p className="hint bundled-hint">
+                  Device reports: <strong>{pingReply}</strong>
+                  {selectedVersion && !pingReply.includes(selectedVersion)
+                    ? ` — the selected version is ${selectedVersion}; flashing anyway.`
+                    : '.'}
                 </p>
               )}
 
