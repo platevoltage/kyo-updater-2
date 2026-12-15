@@ -28,6 +28,7 @@ export const FIRMWARE_VERSIONS: FirmwareVersion[] = Object.entries(modules)
     const name = parts[parts.length - 1] ?? 'firmware.bin'
     return { name, version, url }
   })
-  .sort((first, second) =>
-    first.version.localeCompare(second.version, undefined, { numeric: true }),
+  .sort(
+    // Newest first: numeric comparison so 1.0.10 sorts above 1.0.9.
+    (first, second) => second.version.localeCompare(first.version, undefined, { numeric: true }),
   )

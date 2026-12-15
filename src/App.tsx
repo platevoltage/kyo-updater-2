@@ -24,6 +24,8 @@ import {
   fetchBundledImage,
 } from './lib/bundled'
 import { FIRMWARE_VERSIONS } from './lib/firmware'
+import logoBear from './assets/logo-bear.png'
+import logoText from './assets/logo-text.png'
 import './App.css'
 
 type Status = 'idle' | 'connecting' | 'connected' | 'flashing' | 'restarting' | 'success'
@@ -61,9 +63,10 @@ function parseKyoReply(reply: string): string | null {
 function App() {
   const [status, setStatus] = useState<Status>('idle')
   const [device, setDevice] = useState<DeviceInfo | null>(null)
-  // Firmware version to flash; defaults to the highest version in the list.
+  // Firmware version to flash; defaults to the newest version (the list is
+  // sorted newest-first, so that is the first entry).
   const [selectedVersion, setSelectedVersion] = useState<string | null>(
-    FIRMWARE_VERSIONS[FIRMWARE_VERSIONS.length - 1]?.version ?? null,
+    FIRMWARE_VERSIONS[0]?.version ?? null,
   )
   const [progress, setProgress] = useState<ProgressState | null>(null)
   const [log, setLog] = useState<string[]>([])
@@ -231,7 +234,7 @@ function App() {
     }
   }, [])
 
-  const canFlash = supported && !busy && selectedVersion !== null
+  const canFlash = supported && !busy && selectedVersion !== null && (connected || available)
 
   const statusLabel =
     status === 'connecting'
@@ -645,29 +648,27 @@ function App() {
     <div className="page">
       <header className="site-header">
         <div className="brand">
-          <span className="brand-mark" aria-hidden="true">
-            K
-          </span>
+          <img className="brand-logo" src={logoBear} alt="KYO link logo" />
           <span className="brand-text">
-            <strong>KYO</strong>
+            <img className="brand-wordmark" src={logoText} alt="KYO" />
             <span>Firmware Updater</span>
           </span>
         </div>
-        <span className="header-badge">
+        {/* <span className="header-badge">
           <span className="dot" aria-hidden="true" />
           USB Serial
-        </span>
+        </span> */}
       </header>
 
       <main className="main">
-        <section className="hero">
+        {/* <section className="hero">
           <p className="eyebrow">ESP32 · Web Serial</p>
           <h1>Update your device over USB</h1>
           <p className="lede">
             Flash firmware straight from your browser. No desktop tools, and none of the
             guesswork of copying files onto a mass-storage volume.
           </p>
-        </section>
+        </section> */}
 
         {!supported && (
           <div className="banner banner-warn" role="alert">
@@ -741,21 +742,18 @@ function App() {
             </header>
 
             <div className="card-body">
+              {/* When the device is simply ready there is nothing to say here —
+                  the status pill and version chip in the corner tell the story. */}
+              {(!available || connected) && (
               <div className="connect-row">
                 <div className="connect-copy">
                   <strong>
-                    {device
-                      ? device.description
-                      : available
-                        ? 'KYO link'
-                        : 'No KYO link detected'}
+                    {device ? device.description : 'No KYO link detected'}
                   </strong>
                   <span>
                     {device
                       ? 'Bootloader connected. Ready to flash.'
-                      : available
-                        ? 'Press Flash firmware.'
-                        : 'Plug the KYO link in over USB, then pair it once.'}
+                      : 'Plug the KYO link in over USB, then pair it once.'}
                   </span>
                 </div>
 
@@ -801,6 +799,7 @@ function App() {
                   </button>
                 ) : null}
               </div>
+              )}
 
               {device && (
                 <dl className="device-grid">
@@ -946,7 +945,7 @@ function App() {
                     ? 'Restarting…'
                     : 'Flash firmware'}
               </button>
-
+{/* 
               <p className="hint centered">
                 {!supported
                   ? 'Use a desktop browser with Web Serial support.'
@@ -955,7 +954,7 @@ function App() {
                     : !connected
                       ? 'Bootloader mode happens automatically when you flash.'
                       : 'Keep the cable connected until the device restarts.'}
-              </p>
+              </p> */}
             </div>
           </section>
         </div>

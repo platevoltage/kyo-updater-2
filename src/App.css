@@ -23,28 +23,23 @@
   gap: 11px;
 }
 
-.brand-mark {
-  width: 38px;
-  height: 38px;
-  display: grid;
-  place-items: center;
-  border-radius: 11px;
-  background: linear-gradient(145deg, var(--accent), var(--accent-strong));
-  color: var(--on-accent);
-  font-size: 18px;
-  font-weight: 800;
-  letter-spacing: -0.5px;
-  box-shadow: 0 6px 16px -8px var(--accent);
+.brand-logo {
+  display: block;
+  height: 44px;
+  width: auto;
+  filter: drop-shadow(0 6px 16px -8px var(--accent));
+}
+
+.brand-wordmark {
+  display: block;
+  height: 15px;
+  width: auto;
 }
 
 .brand-text {
   display: grid;
+  align-content: center;
   line-height: 1.15;
-}
-
-.brand-text strong {
-  font-size: 14px;
-  letter-spacing: 0.16em;
 }
 
 .brand-text span {
