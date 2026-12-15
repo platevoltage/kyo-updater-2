@@ -287,7 +287,33 @@ function App() {
     [appendLog],
   )
 
-  const handleConnect = useCallback(() => connect(), [connect])
+  /**
+   * One-time pairing: grant the browser access to the KYO link. This never
+   * enters download mode and never opens a session — the 1200 baud reboot
+   * happens only when a firmware upload needs it.
+   */
+  const handlePair = useCallback(async () => {
+    setError(null)
+    setStatus('connecting')
+    try {
+      const existing = await findGrantedAppPort()
+      if (existing && (await isPortPresent(existing))) {
+        await refreshAvailability()
+        setStatus('idle')
+        return
+      }
+      await navigator.serial.requestPort({ filters: KYO_DEVICE_FILTERS })
+      await refreshAvailability()
+      setStatus('idle')
+    } catch (caught) {
+      if (isUserCancellation(caught)) {
+        setStatus('idle')
+        return
+      }
+      setError(describeError(caught))
+      setStatus('idle')
+    }
+  }, [refreshAvailability])
 
   const handleConnectBootloaderPort = useCallback(async () => {
     try {
@@ -651,7 +677,7 @@ function App() {
                   <button
                     type="button"
                     className="btn btn-primary"
-                    onClick={() => void handleConnect()}
+                    onClick={() => void handlePair()}
                     disabled={!supported || busy}
                   >
                     {status === 'connecting' ? (
@@ -674,7 +700,7 @@ function App() {
                         />
                       </svg>
                     )}
-                    {status === 'connecting' ? 'Connecting…' : 'Pair KYO link'}
+                    {status === 'connecting' ? 'Pairing…' : 'Pair KYO link'}
                   </button>
                 )}
               </div>
