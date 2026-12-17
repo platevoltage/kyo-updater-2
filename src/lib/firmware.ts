@@ -29,6 +29,12 @@ export const FIRMWARE_VERSIONS: FirmwareVersion[] = Object.entries(modules)
     return { name, version, url }
   })
   .sort(
-    // Newest first: numeric comparison so 1.0.10 sorts above 1.0.9.
+    // Newest first: numeric comparison so 1.0.10 sorts above 1.0.9. A "b"
+    // suffix keeps a beta above its base release.
     (first, second) => second.version.localeCompare(first.version, undefined, { numeric: true }),
   )
+
+/** Beta versions end in "b" (e.g. "1.0.3b"). */
+export function isBetaVersion(version: string): boolean {
+  return /b$/i.test(version)
+}

@@ -23,7 +23,7 @@ import {
   bundledPartitions,
   fetchBundledImage,
 } from './lib/bundled'
-import { FIRMWARE_VERSIONS } from './lib/firmware'
+import { FIRMWARE_VERSIONS, isBetaVersion } from './lib/firmware'
 import logoBear from './assets/logo-bear.png'
 import logoText from './assets/logo-text.png'
 import './App.css'
@@ -49,11 +49,12 @@ function formatBytes(bytes: number): string {
 }
 
 /**
- * The firmware answers "KYO LINK - v1.0.2" to KYOping: a fixed prefix that
- * proves the reply came from a KYO link, followed by the version number.
- * Returns just the version number, or null when the reply is unexpected.
+ * The firmware answers "KYO LINK - v1.0.2" (releases) or "KYO LINK - v1.0.3b"
+ * (betas) to KYOping: a fixed prefix that proves the reply came from a KYO
+ * link, followed by the version number. Returns the version including the
+ * beta suffix, or null when the reply is unexpected.
  */
-const KYO_REPLY_PATTERN = /^KYO LINK - v(\d+(?:\.\d+)*)$/
+const KYO_REPLY_PATTERN = /^KYO LINK - v(\d+(?:\.\d+)*b?)$/
 
 function parseKyoReply(reply: string): string | null {
   const match = KYO_REPLY_PATTERN.exec(reply.trim())
@@ -63,10 +64,18 @@ function parseKyoReply(reply: string): string | null {
 function App() {
   const [status, setStatus] = useState<Status>('idle')
   const [device, setDevice] = useState<DeviceInfo | null>(null)
-  // Firmware version to flash; defaults to the newest version (the list is
-  // sorted newest-first, so that is the first entry).
+  // Firmware version to flash; defaults to the newest stable (non-beta)
+  // version. Betas only appear — and can only be selected — with the beta
+  // checkbox ticked.
+  const [showBeta, setShowBeta] = useState(false)
   const [selectedVersion, setSelectedVersion] = useState<string | null>(
-    FIRMWARE_VERSIONS[0]?.version ?? null,
+    FIRMWARE_VERSIONS.find((v) => !isBetaVersion(v.version))?.version ?? null,
+  )
+
+  // The dropdown's list: everything when betas are shown, otherwise only
+  // versions not ending in "b".
+  const visibleVersions = FIRMWARE_VERSIONS.filter(
+    (v) => showBeta || !isBetaVersion(v.version),
   )
   const [progress, setProgress] = useState<ProgressState | null>(null)
   const [log, setLog] = useState<string[]>([])
@@ -106,7 +115,7 @@ function App() {
       setLog((previous) => [...previous, ...completed].slice(-MAX_LOG_LINES))
     }
     setLogTail(logBufferRef.current)
-  }, [])
+  }, [setLog, setLogTail])
 
   const refreshAvailability = useCallback(async () => {
     if (!('serial' in navigator)) return
@@ -856,21 +865,49 @@ function App() {
             </header>
 
             <div className="card-body">
-              {FIRMWARE_VERSIONS.length > 0 ? (
-                <label className="field">
-                  <span>Version</span>
-                  <select
-                    value={selectedVersion ?? ''}
-                    onChange={(event) => setSelectedVersion(event.target.value)}
-                    disabled={busy}
-                  >
-                    {FIRMWARE_VERSIONS.map((version) => (
-                      <option key={version.version} value={version.version}>
-                        {version.version}
-                      </option>
-                    ))}
-                  </select>
-                </label>
+              {visibleVersions.length > 0 ? (
+                <>
+                  <label className="field">
+                    <span>Version</span>
+                    <select
+                      value={selectedVersion ?? ''}
+                      onChange={(event) => setSelectedVersion(event.target.value)}
+                      disabled={busy}
+                    >
+                      {visibleVersions.map((version) => (
+                        <option key={version.version} value={version.version}>
+                          {version.version}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="check-row">
+                    <input
+                      type="checkbox"
+                      checked={showBeta}
+                      onChange={(event) => {
+                        const next = event.target.checked
+                        setShowBeta(next)
+                        // Unchecking can hide the selected beta; fall back to
+                        // the newest version that is still visible.
+                        if (
+                          !next &&
+                          selectedVersion &&
+                          isBetaVersion(selectedVersion)
+                        ) {
+                          setSelectedVersion(
+                            visibleVersions.find((v) => !isBetaVersion(v.version))?.version ??
+                              null,
+                          )
+                        }
+                      }}
+                      disabled={busy}
+                    />
+                    <span>
+                      <strong>Show beta versions</strong>
+                    </span>
+                  </label>
+                </>
               ) : (
                 <p className="notice">
                   <strong>No firmware versions found.</strong> Add one under{' '}
